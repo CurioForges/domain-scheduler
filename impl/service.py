@@ -1,0 +1,565 @@
+"""scheduler 域服务 —— 任务队列/状态机/worker(旧 manager.PipelineManager 的移植)。
+
+语义逐条对齐旧实现(business logic 不变):
+  · create_job → **idle**(空闲待启,不自动跑;避免重启对账误当排队任务拉起);
+    仅声明了 dedup_by_video_url 的管线按 video_url 幂等去重(旧规:仅视频管线)
+  · start_job → 置 queued + 入内存队列;重复入队 409 语义(此处抛 ValueError)
+  · 单 worker 串行;worker 取到后**只跑仍是 queued 的任务**(取消/退出队列/删除
+    的过期队列项一律跳过——兜住 asyncio 队列无法中段删除的残留元组)
+  · 重启对账:遗留 running → failed(提示重新启动);遗留 queued → 按 created_at
+    升序自动归队;每进程各一次
+  · 状态写点:running 写 started_at,终态写 ended_at;运行前重置发布态为 pending
+  · 协作式取消:queued 直接 cancelled;running 置探针由 runner 检查
+
+新系统增量(不改业务,只加广播):
+  · 状态流转同时发布 scheduler/job/status_changed(持久);进度发 job/progress(遥测)
+  · 分发查任务类型注册表(registry)——管线可插拔的落点
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import uuid
+from typing import Any, Optional
+
+from ... import logger
+from ...core import Window
+from ...core.storage import StorageHub, StoreWindow
+from .. import registry
+from ..header import JobDeleted, JobProgress, JobPublishState, JobStatusChanged
+from ..registry import JobCancelled
+from ..schema import ChannelTargets
+
+_TABLE = "scheduler_jobs"
+_TARGETS_TABLE = "scheduler_channel_targets"
+_JSON_COLS = ("publish_payload", "pipeline_params", "post_submit_pending")
+
+
+class JobStatus:
+    IDLE = "idle"
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+_TERMINAL = (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED)
+
+
+class RunContext:
+    """交给 runner 的执行上下文(worker 线程内使用;进度经线程安全通道回主循环)。"""
+
+    def __init__(self, service: "JobSchedulerService", job_id: str,
+                 loop: asyncio.AbstractEventLoop) -> None:
+        self._svc = service
+        self._job_id = job_id
+        self._loop = loop
+
+    def progress(self, percent: float, message: str = "") -> None:
+        asyncio.run_coroutine_threadsafe(
+            self._svc._report_progress(self._job_id, float(percent), message),
+            self._loop).result(timeout=30)
+
+    def should_cancel(self) -> bool:
+        return self._svc._is_cancel_requested(self._job_id)
+
+
+class JobSchedulerService:
+    """任务的一生:建立(idle)→ 启动(queued)→ worker(running)→ 终态。"""
+
+    def __init__(self, bus_win: Window, hub: StorageHub, store_win: StoreWindow,
+                 publish_service: Any = None) -> None:
+        self._bus = bus_win
+        self._hub = hub
+        self._store = store_win
+        self._publish = publish_service   # 发布出闸(publish_service,可空=不发布)
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._pending: set[str] = set()
+        self._active_job_id: str | None = None
+        self._lock = asyncio.Lock()
+        self._create_lock = asyncio.Lock()   # 建任务串行化:并发同 URL 命令的 dedup 不races
+        self._cancel_requested: set[str] = set()
+        self._cancel_guard = threading.Lock()
+        self._running_reconciled = False
+        self._queued_reconciled = False
+
+    # ── 行访问(JSON 列自动(反)序列化)────────────────────────────────────────
+
+    @staticmethod
+    def _decode(row: dict[str, Any]) -> dict[str, Any]:
+        out = dict(row)
+        for col in _JSON_COLS:
+            raw = out.get(col)
+            out[col] = json.loads(raw) if raw else None
+        return out
+
+    async def get_job(self, job_id: str) -> dict[str, Any] | None:
+        rows = await self._hub.read(_TABLE, where="job_id = ?", params=(job_id,), limit=1)
+        return self._decode(rows[0]) if rows else None
+
+    async def find_by_video_url(self, video_url: str) -> dict[str, Any] | None:
+        rows = await self._hub.read(_TABLE, where="video_url = ?", params=(video_url,),
+                                    order_by="created_at DESC", limit=1)
+        return self._decode(rows[0]) if rows else None
+
+    async def _update(self, job_id: str, **cols: Any) -> None:
+        for c in _JSON_COLS:
+            if c in cols and not isinstance(cols[c], str):
+                cols[c] = json.dumps(cols[c], ensure_ascii=False) if cols[c] else ""
+        cols["updated_at"] = time.time()
+        rows = await self._hub.read(_TABLE, where="job_id = ?", params=(job_id,), limit=1)
+        if not rows:
+            raise ValueError(f"任务不存在: {job_id}")
+        await self._store.update_row(_TABLE, rows[0]["id"], cols)
+
+    # ── 状态写点(与旧 update_job_status 语义一致 + 总线广播)─────────────────
+
+    async def _set_status(self, job_id: str, status: str, error_msg: str | None,
+                          task_type: str = "") -> None:
+        cols: dict[str, Any] = {"status": status, "error_msg": error_msg or ""}
+        now = time.time()
+        if status == JobStatus.RUNNING:
+            row = await self.get_job(job_id)
+            if row and not row.get("started_at"):
+                cols["started_at"] = now
+        if status in _TERMINAL:
+            cols["ended_at"] = now
+        await self._update(job_id, **cols)
+        await self._bus.publish("scheduler/job/status_changed", JobStatusChanged(
+            job_id=job_id, status=status, task_type=task_type))
+
+    async def _report_progress(self, job_id: str, percent: float, message: str) -> None:
+        await self._update(job_id, progress=percent, progress_message=message[:128])
+        await self._bus.publish("scheduler/job/progress", JobProgress(
+            job_id=job_id, stage=message[:64], percent=percent))
+
+    # ── 取消探针(worker 线程读,主循环写)────────────────────────────────────
+
+    def _mark_cancel(self, job_id: str) -> None:
+        with self._cancel_guard:
+            self._cancel_requested.add(job_id)
+
+    def _clear_cancel(self, job_id: str) -> None:
+        with self._cancel_guard:
+            self._cancel_requested.discard(job_id)
+
+    def _is_cancel_requested(self, job_id: str) -> bool:
+        with self._cancel_guard:
+            return job_id in self._cancel_requested
+
+    # ── 建立与启动(旧 create_job / start_pipeline 语义)──────────────────────
+
+    async def create_job(self, *, video_url: str, target_lang: str = "zh",
+                         priority: int = 5, pipeline_params: dict | None = None,
+                         task_type: str = "video_translate") -> dict[str, Any]:
+        entry = registry.get(task_type)              # 未注册类型:立即显式失败
+        vu = video_url.strip()
+        if entry.dedup_by_video_url:
+            existing = await self.find_by_video_url(vu)
+            if existing is not None:
+                return {"job_id": existing["job_id"], "status": existing["status"],
+                        "deduped": True}
+        params = dict(pipeline_params or {})
+        channel_id = str(params.pop("channel_id", "") or "").strip()
+        connection_id = str(params.pop("connection_id", "")
+                            or params.pop("connectionId", "") or "").strip()
+        job_id = str(uuid.uuid4())
+        now = time.time()
+        # 建任务时定格发布目标快照(publish_payload.targets,pending 占位):前端
+        # 从建立起就能看到"将发到哪";出闸仍现读现解析并以实发覆盖。解析不到
+        # (如频道尚未绑定)不阻塞建任务——出闸处才显式失败,这里只留空。
+        publish_payload = ""
+        if params.get("publish_to_platform") and self._publish is not None:
+            try:
+                snap = await self._publish.targets_snapshot({
+                    "job_id": job_id, "pipeline_params": params,
+                    "connection_id": connection_id, "channel_id": channel_id})
+                publish_payload = json.dumps({"targets": snap}, ensure_ascii=False)
+            except Exception as exc:  # noqa: BLE001 — 快照失败不阻塞建任务
+                logger.warning("发布目标快照解析失败(建任务不阻塞,出闸时显式失败)"
+                               "job=%s err=%s", job_id[:8], exc,
+                               layer="SCHEDULER", component="Scheduler")
+        await self._store.insert_row(_TABLE, {
+            "job_id": job_id, "video_url": vu, "task_type": task_type,
+            "target_lang": target_lang.strip(), "status": JobStatus.IDLE,
+            "priority": priority,
+            "pipeline_params": json.dumps(params, ensure_ascii=False) if params else "",
+            "connection_id": connection_id, "channel_id": channel_id,
+            "publish_payload": publish_payload,
+            "created_at": now, "updated_at": now,
+        })
+        logger.info("任务已建立 job=%s type=%s url=%s(idle,待启动)",
+                    job_id[:8], task_type, vu[:60],
+                    layer="SCHEDULER", component="Scheduler")
+        return {"job_id": job_id, "status": JobStatus.IDLE, "deduped": False}
+
+    async def start_job(self, job_id: str) -> dict[str, Any]:
+        await self._reconcile_stale_running_once()
+        await self._reconcile_orphaned_queued_once(exclude_job_id=job_id)
+        row = await self.get_job(job_id)
+        if row is None:
+            raise ValueError(f"任务不存在: {job_id}")
+        if row["status"] == JobStatus.RUNNING:
+            raise ValueError("任务正在执行中")
+        async with self._lock:
+            if job_id in self._pending:
+                raise ValueError("任务已在队列中")
+            self._pending.add(job_id)
+            position = len(self._pending)
+        self._clear_cancel(job_id)
+        await self._set_status(job_id, JobStatus.QUEUED, None, row["task_type"])
+        await self._queue.put(job_id)
+        return {"ok": True, "job_id": job_id, "queue_position": position,
+                "active_job_id": self._active_job_id}
+
+    async def cancel_job(self, job_id: str) -> dict[str, Any]:
+        """queued → 直接 cancelled(worker 跳过);running → 置探针协作取消。"""
+        row = await self.get_job(job_id)
+        if row is None:
+            raise ValueError(f"任务不存在: {job_id}")
+        self._mark_cancel(job_id)
+        if row["status"] == JobStatus.QUEUED:
+            async with self._lock:
+                self._pending.discard(job_id)
+            await self._set_status(job_id, JobStatus.CANCELLED, None, row["task_type"])
+            return {"ok": True, "status": JobStatus.CANCELLED}
+        return {"ok": True, "status": row["status"], "cancel_requested": True}
+
+    async def delete_job(self, job_id: str) -> dict[str, Any]:
+        """删除任务行(从列表移除)。running 拒绝(协作取消是异步的,直接删会留下
+        跑飞的 runner 写回已不存在的行);终态/queued/idle 均可删。queued 顺带出队。"""
+        row = await self.get_job(job_id)
+        if row is None:
+            raise ValueError(f"任务不存在: {job_id}")
+        if row["status"] == JobStatus.RUNNING:
+            raise ValueError(f"运行中任务不可直接删除(请先取消): {job_id}")
+        if row["status"] == JobStatus.QUEUED:
+            async with self._lock:
+                self._pending.discard(job_id)
+        self._clear_cancel(job_id)                   # 清掉可能残留的取消探针
+        await self._store.delete(_TABLE, row["id"])
+        # 跨域清理走消息(写权随目录):task 域订阅后清该 job 的检查点行
+        await self._bus.publish("scheduler/job/deleted", JobDeleted(
+            job_id=job_id, task_type=row["task_type"]))
+        return {"ok": True, "deleted": job_id}
+
+    # ── 重启对账(旧语义逐条保留)─────────────────────────────────────────────
+
+    async def _reconcile_stale_running_once(self) -> None:
+        if self._running_reconciled:
+            return
+        self._running_reconciled = True
+        rows = await self._hub.read(_TABLE, where="status = ?",
+                                    params=(JobStatus.RUNNING,))
+        for r in rows:
+            await self._set_status(
+                r["job_id"], JobStatus.FAILED,
+                "服务重载恢复:检测到遗留 running 状态,已自动标记失败,请重新启动任务",
+                r["task_type"])
+        if rows:
+            logger.warning("检测到遗留 running 任务,已自动恢复为 failed count=%d",
+                           len(rows), layer="SCHEDULER", component="Scheduler")
+
+    async def _reconcile_orphaned_queued_once(self, exclude_job_id: str | None = None) -> None:
+        if self._queued_reconciled:
+            return
+        self._queued_reconciled = True
+        rows = await self._hub.read(_TABLE, where="status = ?",
+                                    params=(JobStatus.QUEUED,),
+                                    order_by="created_at ASC")
+        requeued = []
+        for r in rows:
+            jid = r["job_id"]
+            if jid == exclude_job_id or jid == self._active_job_id:
+                continue
+            async with self._lock:
+                if jid in self._pending:
+                    continue
+                self._pending.add(jid)
+            self._clear_cancel(jid)
+            await self._queue.put(jid)
+            requeued.append(jid)
+        if requeued:
+            logger.warning("检测到重载遗留 queued 任务,已自动归队 count=%d",
+                           len(requeued), layer="SCHEDULER", component="Scheduler")
+
+    # ── worker(单例串行;分发查注册表)────────────────────────────────────────
+
+    async def run_worker(self) -> None:
+        """组装点 create_task 启动;启动即做一次重启对账。"""
+        await self._reconcile_stale_running_once()
+        await self._reconcile_orphaned_queued_once()
+        logger.info("scheduler worker 上岗(已注册管线:%s)",
+                    ",".join(registry.registered()) or "无",
+                    layer="SCHEDULER", component="Scheduler")
+        while True:
+            job_id = await self._queue.get()
+            async with self._lock:
+                self._pending.discard(job_id)
+            try:
+                await self._run_one(job_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — worker 永不因单任务而死
+                logger.error("worker 执行异常 job=%s err=%s", job_id[:8], exc,
+                             layer="SCHEDULER", component="Scheduler")
+
+    async def _run_one(self, job_id: str) -> None:
+        row = await self.get_job(job_id)
+        if row is None or row["status"] != JobStatus.QUEUED:
+            return                                    # 过期队列项(取消/退出/删除)跳过
+        task_type = row["task_type"]
+        entry = registry.get(task_type)
+        # 运行前重置发布态(旧 worker 语义)
+        await self._update(job_id, publish_status="pending", publish_error="",
+                           published_at=None)
+        await self._set_status(job_id, JobStatus.RUNNING, None, task_type)
+        self._active_job_id = job_id
+        ctx = RunContext(self, job_id, asyncio.get_running_loop())
+        try:
+            run_mode = entry.infer_run_mode(row) if entry.infer_run_mode else "full"
+            row["run_mode"] = run_mode
+            result = await asyncio.to_thread(entry.runner, row, ctx)
+            extra: dict[str, Any] = {}
+            if isinstance(result, dict) and result.get("video_duration_sec"):
+                extra["video_duration_sec"] = float(result["video_duration_sec"])
+            if extra:
+                await self._update(job_id, **extra)
+            await self._set_status(job_id, JobStatus.SUCCEEDED, None, task_type)
+            if self._publish is not None:
+                # 发布出闸独立于任务终态(旧语义:发布失败不改 succeeded)
+                asyncio.create_task(self._publish_after_success(job_id),
+                                    name=f"publish-{job_id[:8]}")
+        except JobCancelled:
+            await self._set_status(job_id, JobStatus.CANCELLED, None, task_type)
+            logger.info("任务已取消 job=%s", job_id[:8],
+                        layer="SCHEDULER", component="Scheduler")
+        except Exception as exc:  # noqa: BLE001 — 任务失败显式落库
+            await self._set_status(job_id, JobStatus.FAILED, str(exc)[:2000], task_type)
+            logger.error("任务失败 job=%s err=%s", job_id[:8], exc,
+                         layer="SCHEDULER", component="Scheduler")
+        finally:
+            self._active_job_id = None
+            self._clear_cancel(job_id)
+
+    async def _publish_state_telemetry(self, job_id: str, state: str,
+                                       platform: str, detail: str) -> None:
+        """发布态遥测(EPHEMERAL):契约在 header 声明多时却无发布者(孤儿契约,
+        前端监听空转)——发布态每次变化在此发声;持久事实仍在 jobs 行 publish_* 列。"""
+        if self._bus is None:      # 局部装配(单测)无总线窗口
+            return
+        await self._bus.publish("scheduler/job/publish_state", JobPublishState(
+            job_id=job_id, state=state, platform=platform, detail=detail[:200]))
+
+    async def _publish_after_success(self, job_id: str) -> None:
+        row = await self.get_job(job_id)
+        if row is None:
+            return
+        try:
+            sent = await self._publish.maybe_publish(row)
+        except Exception as exc:  # noqa: BLE001 — 出闸失败=发布态失败,任务终态不动
+            await self._update(job_id, publish_status="failed",
+                               publish_error=str(exc)[:500])
+            return
+        if sent:
+            # 逐目标状态占位(pending):回流按平台逐个覆盖,聚合见 on_publish_finished。
+            # 结构性修正:状态从任务级单槽升级为 publish_payload.targets 逐目标账本,
+            # 多目标不再"后到覆盖"、重试不再全量重发。
+            payload = dict(row.get("publish_payload") or {})
+            targets = dict(payload.get("targets") or {})
+            for platform, account, name in sent:
+                targets[platform] = {"status": "pending", "account": account,
+                                     "account_name": name, "detail": ""}
+            await self._update(job_id, publish_payload={**payload, "targets": targets},
+                               publish_status="pending", publish_error="")
+
+    # ── 总线订阅处理器(轻量律:只建任务入队,毫秒级)─────────────────────────
+
+    async def on_job_requested(self, env: Any) -> None:
+        p = env.payload
+        await self._create_and_start(
+            video_url=p.video_url, target_lang=p.target_lang,
+            priority=p.priority, pipeline_params=p.pipeline_params,
+            task_type=p.task_type)
+
+    async def on_job_cancel(self, env: Any) -> None:
+        """取消命令:任务不存在只告警不进死信(取消一个不存在的东西无需重试)。"""
+        try:
+            r = await self.cancel_job(env.payload.job_id)
+            logger.info("取消命令受理 job=%s → %s", env.payload.job_id[:8], r,
+                        layer="SCHEDULER", component="Scheduler")
+        except ValueError as exc:
+            logger.warning("取消命令忽略:%s", exc, layer="SCHEDULER", component="Scheduler")
+
+    async def on_job_delete(self, env: Any) -> None:
+        """删除命令:running 拒绝(须先取消);其余从库移除。不存在只告警不进死信。"""
+        job_id = env.payload.job_id
+        try:
+            r = await self.delete_job(job_id)
+            logger.info("删除命令受理 job=%s → %s", job_id[:8], r,
+                        layer="SCHEDULER", component="Scheduler")
+        except ValueError as exc:
+            logger.warning("删除命令忽略:%s", exc, layer="SCHEDULER", component="Scheduler")
+
+    async def on_schedule_due(self, env: Any) -> None:
+        p = env.payload
+        # 日报持久发布目标(旧 scheduler 语义:出刊时刻快照进 pipeline_params)
+        pp = None
+        if p.task_type == "news_digest":
+            rows = await self._hub.read("task_digest_settings", kind="settings", limit=1)
+            targets = [str(x).strip() for x in
+                       ((rows[0]["data"].get("publish_targets") if rows else None) or [])
+                       if str(x).strip()]
+            if targets:
+                pp = {"publish_to_platform": True, "publish_targets": targets}
+        await self._create_and_start(
+            video_url=f"digest://{time.strftime('%Y-%m-%d')}",
+            task_type=p.task_type, pipeline_params=pp)
+
+    async def on_monitor_discovered(self, env: Any) -> None:
+        p = env.payload
+        if not p.auto_job:          # 仅发现记录(频道未开 auto_job / 首轮 / 超时长)
+            return
+        await self._create_and_start(
+            video_url=p.video_url, task_type=p.task_type,   # 频道绑定的任务类型
+            target_lang=p.target_lang,
+            pipeline_params={"publish_to_platform": True, "channel_id": p.channel_id})
+
+    async def on_job_republish(self, env: Any) -> None:
+        """重试发布:只重走发布出闸,不重跑管线(产物在盘上,maybe_publish 自足)。
+
+        前提显式校验:任务存在且 succeeded、带发布意图;不满足即错误日志(命令已销账)。
+        重置发布态为 pending 后派发出闸(轻量律:handler 毫秒返回)。"""
+        job_id = str(env.payload.job_id)
+        row = await self.get_job(job_id)
+        if row is None:
+            logger.error("重试发布:任务不存在 job=%s", job_id[:8],
+                         layer="SCHEDULER", component="Scheduler")
+            return
+        if row.get("status") != JobStatus.SUCCEEDED:
+            logger.error("重试发布:任务未成功(status=%s),无产物可发 job=%s",
+                         row.get("status"), job_id[:8],
+                         layer="SCHEDULER", component="Scheduler")
+            return
+        pp = row.get("pipeline_params") or {}
+        if not pp.get("publish_to_platform"):
+            logger.error("重试发布:任务无发布意图(publish_to_platform 未置)job=%s",
+                         job_id[:8], layer="SCHEDULER", component="Scheduler")
+            return
+        if self._publish is None:
+            logger.error("重试发布:发布出闸未接线 job=%s", job_id[:8],
+                         layer="SCHEDULER", component="Scheduler")
+            return
+        await self._update(job_id, publish_status="pending", publish_error="")
+        logger.info("重试发布 job=%s(产物直发,不重跑管线)", job_id[:8],
+                    layer="SCHEDULER", component="Scheduler")
+        asyncio.create_task(self._publish_after_success(job_id),
+                            name=f"republish-{job_id[:8]}")
+
+    async def on_publish_discard(self, env: Any) -> None:
+        """丢弃失败的发布(人工确认不再重试):publish_status → discarded(终态)。
+        仅 failed 可丢弃(显式校验);publish_error/逐目标账本保留作审计,任务行不动。"""
+        job_id = str(env.payload.job_id)
+        row = await self.get_job(job_id)
+        if row is None:
+            logger.error("丢弃发布:任务不存在 job=%s", job_id[:8],
+                         layer="SCHEDULER", component="Scheduler")
+            return
+        if row.get("publish_status") != "failed":
+            logger.error("丢弃发布:仅 failed 可丢弃(现为 %s)job=%s",
+                         row.get("publish_status"), job_id[:8],
+                         layer="SCHEDULER", component="Scheduler")
+            return
+        await self._update(job_id, publish_status="discarded")
+        await self._publish_state_telemetry(job_id, "discarded", "", "人工放弃")
+        logger.info("发布已丢弃(人工放弃,不再重试)job=%s", job_id[:8],
+                    layer="SCHEDULER", component="Scheduler")
+
+    async def on_channel_targets_edit(self, env: Any) -> None:
+        """频道→发布目标绑定编辑:整行置换,空列表=解绑(发布时现读,见 publish_service)。"""
+        p = env.payload
+        # dict.fromkeys:去重且保序(前端混型/重复提交的最后防线)
+        ids = list(dict.fromkeys(
+            str(x).strip() for x in (p.connection_ids or []) if str(x).strip()))
+        rows = await self._hub.read(_TARGETS_TABLE, where="channel_id = ?",
+                                    params=(p.channel_id,))
+        if not ids:
+            for r in rows:
+                await self._store.delete(_TARGETS_TABLE, r["id"])
+            logger.info("频道发布目标解绑 channel_id=%s", p.channel_id,
+                        layer="SCHEDULER", component="Scheduler")
+            return
+        rec = ChannelTargets(channel_id=p.channel_id, connection_ids=ids)
+        if rows:
+            await self._store.update(_TARGETS_TABLE, rows[0]["id"], rec)
+            for r in rows[1:]:      # 历史脏数据兜底:同频道只留一行
+                await self._store.delete(_TARGETS_TABLE, r["id"])
+        else:
+            await self._store.insert(_TARGETS_TABLE, "targets", rec)
+        logger.info("频道发布目标绑定 channel_id=%s targets=%d", p.channel_id, len(ids),
+                    layer="SCHEDULER", component="Scheduler")
+
+    async def on_publish_finished(self, env: Any) -> None:
+        """发布结果回流:逐目标记账 + 聚合(发布失败不改任务状态——旧语义)。
+
+        结构性修正:多目标各自回流,此前任务级单槽是"后到覆盖"(失败可能被后到的
+        成功掩盖)。现按 publish_payload.targets 逐平台记状态,任务级发布态是聚合:
+        有 pending → pending(等全部回流);否则有 failed → failed;否则 published。"""
+        p = env.payload
+        row = await self.get_job(p.job_id)
+        if row is None:
+            logger.warning("发布回流:任务不存在 job=%s", p.job_id[:8],
+                           layer="SCHEDULER", component="Scheduler")
+            return
+        payload = dict(row.get("publish_payload") or {})
+        targets = dict(payload.get("targets") or {})
+        ent = dict(targets.get(p.platform) or {})    # 无占位(旧任务)也能落账
+        ent.update({"status": "published" if p.ok else "failed",
+                    "detail": (p.detail or "")[:300]})
+        targets[p.platform] = ent
+
+        statuses = [str(t.get("status") or "") for t in targets.values()]
+        if "pending" in statuses:
+            agg = "pending"
+        elif "failed" in statuses:
+            agg = "failed"
+        else:
+            agg = "published"
+        cols: dict[str, Any] = {
+            "publish_payload": {**payload, "targets": targets},
+            "publish_status": agg,
+            "publish_error": "; ".join(
+                f"{k}: {t.get('detail') or '(无详情)'}"
+                for k, t in targets.items() if t.get("status") == "failed")[:500],
+        }
+        if agg == "published":
+            cols["published_at"] = time.time()
+        await self._update(p.job_id, **cols)
+        await self._publish_state_telemetry(p.job_id, agg, p.platform,
+                                            p.detail if not p.ok else "")
+
+    async def _create_and_start(self, **kw: Any) -> None:
+        # 建+起整体串行:否则并发同 URL 命令(前端双击/持久消息重投交错)会各自 dedup 查空、
+        # 各自建行各自启动 → 同一视频双跑,腐化 data/jobs 产物(实测复现:concurrent→2 行 2 跑)。
+        async with self._create_lock:
+            await self.__create_and_start_locked(**kw)
+
+    async def __create_and_start_locked(self, **kw: Any) -> None:
+        created = await self.create_job(**kw)
+        if created.get("deduped"):
+            # 旧调度器语义:已有任务且非 failed/cancelled/idle → 视为已出刊/在途,跳过;
+            # 终态失败或空闲的同键任务 → 重启同一行(不另起新行)
+            if created["status"] in (JobStatus.IDLE, JobStatus.FAILED, JobStatus.CANCELLED):
+                logger.info("命令去重:重启既有任务 job=%s(原状态 %s)",
+                            created["job_id"][:8], created["status"],
+                            layer="SCHEDULER", component="Scheduler")
+                await self.start_job(created["job_id"])
+            else:
+                logger.info("命令去重:video_url 已有任务 job=%s status=%s,跳过",
+                            created["job_id"][:8], created["status"],
+                            layer="SCHEDULER", component="Scheduler")
+            return
+        await self.start_job(created["job_id"])

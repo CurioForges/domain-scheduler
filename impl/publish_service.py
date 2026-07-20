@@ -1,0 +1,251 @@
+"""scheduler 域发布链 —— 目标解析 + 统一 packet 构建 + 发布请求出闸。
+
+旧 src/pipeline/publish_artifacts.py 的移植(news_digest 适用子集;
+video_translate 的 B站编排/字幕/章节随 #7 迁入,B站直连路径整支弃用):
+  · 目标解析优先级不变:connection_ids(publish_targets)> connection_id
+    > channel_id(发布时读 scheduler_channel_targets 绑定,未绑定显式失败)
+    > 全无 → 显式失败,禁静默回退;
+  · 同任务同平台仅投一次(dedup,重复目标告警跳过);
+  · 统一全量 packet(publish_data 结构)——主服务不挑平台不裁剪,
+    引擎各平台 publish_steps 自取所需;本地文件路径统一转绝对
+    (引擎独立进程 cwd 不同,此处是 packet 出闸唯一出口);
+  · 送发布 = 发 scheduler/publish/requested(持久投递,一条消息=一个平台目标);
+    结果由 publishers/publish/finished 回流(on_publish_finished 已有),
+    取代旧 fire-and-forget HTTP + 回调。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from ... import logger
+from ...core import Window
+from ...core.storage import StorageHub
+from ..header import PublishRequested
+
+_JOBS_DIR = Path("data/jobs")
+_CONN_TABLE = "platform_adapters_connections"
+_TARGETS_TABLE = "scheduler_channel_targets"
+
+
+class PublishFailedError(RuntimeError):
+    """媒体处理成功但发布环节失败(目标缺失/解析失败)。"""
+
+
+class PublishService:
+    """发布出闸:任务成功后按目标逐平台发 publish/requested。"""
+
+    def __init__(self, bus_win: Window, hub: StorageHub) -> None:
+        self._bus = bus_win
+        self._hub = hub
+
+    # ── 目标解析(旧 _publish_to_targets 的优先级与去重语义)──────────────────
+
+    async def _resolve_connection(self, ref: str) -> tuple[str, str, str, str]:
+        """连接引用 → (platform_type, account_ref, provider, account_name)。
+
+        ref 兼容两种形态:信封行 id(纯数字,#9 迁移后的规范形态)或引擎
+        account_key("douyin:uid",设置页手填的过渡形态)。解析不到显式报错。
+        account_name = 昵称/显示名(供发布账本展示;account_ref 是 uid,不适合
+        直接给人看)。"""
+        row = None
+        if ref.isdigit():
+            rows = await self._hub.read(_CONN_TABLE, where="id = ?",
+                                        params=(int(ref),), limit=1)
+            row = rows[0] if rows else None
+        if row is None:
+            rows = await self._hub.read(
+                _CONN_TABLE, kind="connection",
+                where="provider LIKE 'engine_%'", limit=500)
+            row = next((r for r in rows
+                        if r["data"].get("access_token") == ref), None)
+        if row is None:
+            raise PublishFailedError(f"未找到连接记录 connection={ref}")
+        data = row["data"]
+        provider = str(data.get("provider") or "")
+        if not provider.startswith("engine_"):
+            raise PublishFailedError(
+                f"不支持的发布 provider={provider}(B站直连已弃用,发布只走引擎)")
+        tok = str(data.get("access_token") or "")
+        account_ref = tok.split(":", 1)[1] if ":" in tok else tok
+        name = str(data.get("nickname") or data.get("display_name") or "").strip()
+        return (provider[len("engine_"):], account_ref, provider, name)
+
+    async def _resolve_targets(self, job: dict[str, Any]) -> list[tuple[str, str, str, str]]:
+        """按旧优先级解析发布目标,返回去重后的 (platform, account_ref, provider, account_name) 列表。"""
+        pp = job.get("pipeline_params") or {}
+        refs: list[str] = [str(x).strip() for x in (pp.get("publish_targets") or [])
+                           if str(x).strip()]
+        if not refs and job.get("connection_id"):
+            refs = [str(job["connection_id"])]
+        if not refs and job.get("channel_id"):
+            # 频道绑定:发布时现读 scheduler_channel_targets(旧语义——绑定改动
+            # 对已建未发任务即时生效);未绑定显式失败,禁静默回退。
+            cid = str(job["channel_id"])
+            rows = await self._hub.read(_TARGETS_TABLE, kind="targets",
+                                        where="channel_id = ?", params=(cid,), limit=1)
+            refs = [str(x).strip() for x in
+                    ((rows[0]["data"].get("connection_ids") or []) if rows else [])
+                    if str(x).strip()]
+            if not refs:
+                raise PublishFailedError(
+                    f"频道未绑定发布目标 channel_id={cid}(频道监控页可绑定)")
+        if not refs:
+            raise PublishFailedError(
+                "发布目标缺失:未提供 publish_targets 或 connection_id(禁静默回退)")
+
+        out: list[tuple[str, str, str, str]] = []
+        seen_platforms: set[str] = set()
+        for ref in refs:
+            platform, account_ref, provider, name = await self._resolve_connection(ref)
+            if platform in seen_platforms:      # 同任务同平台仅投一次(旧语义)
+                logger.warning("同任务命中同平台多个发布目标,跳过重复 job=%s platform=%s ref=%s",
+                               job["job_id"][:8], platform, ref,
+                               layer="SCHEDULER", component="Publish")
+                continue
+            seen_platforms.add(platform)
+            out.append((platform, account_ref, provider, name))
+        return out
+
+    async def targets_snapshot(self, job: dict[str, Any]) -> dict[str, dict[str, str]]:
+        """建任务时的目标快照:按当下配置解析,定格为逐目标账本占位(pending)。
+
+        快照只定格"预期发到哪"供展示;出闸仍现读现解析(绑定改动对已建未发
+        任务即时生效),实发结果按平台覆盖本快照。解析失败向上抛,调用方决定
+        是否阻塞(建任务时不阻塞——出闸处才是显式失败点)。"""
+        resolved = await self._resolve_targets(job)
+        return {platform: {"status": "pending", "account": account,
+                           "account_name": name, "detail": ""}
+                for platform, account, _provider, name in resolved}
+
+    # ── 统一 packet(内容全集 + 平台路由章;平台无差别)──────────────────────
+    #
+    # 平台无差别铁律:内容包对所有平台**字节相同**,零 `if platform ==`。调用方
+    # 送管线产物全集(四比例封面 / 长短标题 / 标签 / 章节 / 字幕),各平台在引擎
+    # 侧的 publisher 自取所需(封面比例 pick_cover 按偏好挑、标题长短各选、话题数
+    # 各定、章节字幕 B站取其它忽略)。平台专属知识全在引擎,调用方连"哪个平台要
+    # 什么"都不需要知道——每目标只在通用内容上盖一枚路由章 {type, connection_id}。
+
+    @staticmethod
+    def _abs(p: str) -> str:
+        return str(Path(p).resolve()) if p else ""
+
+    def _subtitle_tracks(self, outputs: dict[str, Any], *,
+                         target_key: str, source_key: str) -> list[list[str]]:
+        """字幕轨 [[path, raw_lang], ...](引擎侧 normalize 语言码);缺文件跳过。
+        raw_lang 用管线产物的 target_lang/source_lang,引擎照旧归一(旧语义不变)。"""
+        target_lang = str(outputs.get("target_lang") or "").strip()
+        source_lang = str(outputs.get("source_lang") or "").strip()
+        tracks: list[list[str]] = []
+        for key, lang in ((target_key, target_lang), (source_key, source_lang)):
+            p = str(outputs.get(key) or "").strip()
+            if p and Path(p).exists():
+                tracks.append([self._abs(p), lang])
+        return tracks
+
+    def build_content_packet(self, *, outputs: dict[str, Any], source_url: str,
+                             is_portrait: bool) -> dict[str, Any]:
+        """管线产物 → 平台无差别的内容全集(不含 platform 路由章)。"""
+        title = str(outputs.get("generated_title") or "").strip() or "未命名"
+        short = str(outputs.get("generated_short_title") or "").strip() or title
+        # 四比例封面全给,引擎各平台 pick_cover 按自身偏好挑(竖版平台要 3:4/1:1,
+        # 只送 16:9 会让竖版平台退回横图——旧漏送 bug 在此根治)
+        covers = {
+            "16:9": self._abs(str(outputs.get("cover_image") or "")),
+            "4:3": self._abs(str(outputs.get("cover_image_4_3") or "")),
+            "1:1": self._abs(str(outputs.get("cover_image_1_1") or "")),
+            "3:4": self._abs(str(outputs.get("cover_image_3_4") or "")),
+        }
+        # 分P:主视频固定 parts[0];B站 2P 原版(仅管线产出原版视频时)作 parts[1]
+        # ——引擎 api_submit 从 parts[1:] 取额外分P上传(不读顶层 extra_parts),
+        # 上传后产出 extra_part_cids,post_submit 接力时 p2_subtitles 据此配 cid。
+        parts = [{"title": "主视频",
+                  "path": self._abs(str(outputs.get("final_video") or ""))}]
+        orig_video = self._abs(str(outputs.get("orig_video") or ""))
+        if orig_video:
+            parts.append({"title": "原版", "path": orig_video})
+        return {
+            "titles": {"short": short, "long": title},
+            "description": str(outputs.get("generated_description") or ""),
+            "tags": [str(t) for t in (outputs.get("generated_tags") or [])],
+            "cover": {k: v for k, v in covers.items() if v},
+            "is_portrait": is_portrait,
+            "parts": parts,
+            # 章节/字幕顶层字段:引擎 post_submit(审核后)读取;引擎自链接力时,
+            # followup 包继承原包这几个顶层字段(见 BilibiliPublisher.chained_followup)
+            "chapters": list(outputs.get("generated_chapters") or []),
+            "subtitles": self._subtitle_tracks(
+                outputs, target_key="target_subtitle", source_key="source_subtitle"),
+            "p2_subtitles": self._subtitle_tracks(
+                outputs, target_key="orig_target_subtitle",
+                source_key="orig_source_subtitle"),
+            "source_url": source_url,
+            "requested_at": int(time.time() * 1000),
+        }
+
+    def build_packet(self, *, platform_type: str, account_ref: str,
+                     outputs: dict[str, Any], source_url: str,
+                     is_portrait: bool) -> dict[str, Any]:
+        """内容全集 + 平台路由章。内容对所有平台一致,platform_type 只用于路由
+        (定位账号),不参与内容裁剪(分区 tid 由引擎经 B站 predict 自决,不进包)。"""
+        content = self.build_content_packet(
+            outputs=outputs, source_url=source_url, is_portrait=is_portrait)
+        return {"platform": {"type": platform_type, "connection_id": account_ref},
+                **content}
+
+    # ── 出闸(worker 成功后调用;失败只写发布态,不改任务终态)────────────────
+
+    async def maybe_publish(self, job: dict[str, Any]) -> list[tuple[str, str, str]]:
+        """有发布意图则解析目标并逐个发 publish/requested,返回实发的 (platform, account, account_name) 清单。
+
+        逐目标幂等:job.publish_payload.targets 里已 published 的平台**跳过不重发**
+        ——重试发布(republish)只补失败/未回流目标,已成功平台绝不重复投稿
+        (结构性修正:此前状态是任务级单槽,重试=全目标重发)。
+        发布环节的失败写 publish_status=failed,任务 succeeded 不受影响(旧语义)。"""
+        pp = job.get("pipeline_params") or {}
+        if not pp.get("publish_to_platform"):
+            return []
+        job_id = str(job["job_id"])
+        try:
+            summary_path = _JOBS_DIR / job_id / "pipeline_summary.json"
+            if not summary_path.exists():
+                raise PublishFailedError(f"pipeline_summary.json 不存在: {summary_path}")
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            outputs = summary.get("outputs") or {}
+            video = str(outputs.get("final_video") or "")
+            if not video or not Path(video).exists():
+                raise PublishFailedError(f"未找到可发布视频: {video or '(空)'}")
+
+            from ...engines.media.ffmpeg_tool import FfmpegTool
+            w, h = await asyncio.to_thread(FfmpegTool.get_video_dimensions, video)
+            targets = await self._resolve_targets(job)
+
+            # 内容全集组装一次(平台无差别):各目标只盖路由章 {type, connection_id}
+            content = self.build_content_packet(
+                outputs=outputs, source_url=str(job.get("video_url") or ""),
+                is_portrait=h > w > 0)
+            prior = ((job.get("publish_payload") or {}).get("targets") or {})
+            sent: list[tuple[str, str, str]] = []
+            for platform, account_ref, provider, name in targets:
+                if (prior.get(platform) or {}).get("status") == "published":
+                    logger.info("跳过已发布平台 job=%s platform=%s(逐目标幂等,防重复投稿)",
+                                job_id[:8], platform,
+                                layer="SCHEDULER", component="Publish")
+                    continue
+                packet = {"platform": {"type": platform, "connection_id": account_ref},
+                          **content}
+                await self._bus.publish("scheduler/publish/requested", PublishRequested(
+                    job_id=job_id, platform=platform, packet=packet))
+                logger.info("发布请求出闸 job=%s → %s(账号 %s)",
+                            job_id[:8], provider, account_ref,
+                            layer="SCHEDULER", component="Publish")
+                sent.append((platform, account_ref, name))
+            return sent
+        except Exception as exc:  # noqa: BLE001 — 发布环节失败不改任务终态
+            logger.error("发布出闸失败 job=%s err=%s", job_id[:8], exc,
+                         layer="SCHEDULER", component="Publish")
+            raise

@@ -1,0 +1,84 @@
+"""scheduler 域窗口 —— 任务调度(job 生命周期状态机)。
+
+职责:响应建任务命令(来自 web/daemons),对外广播任务状态与进度;
+发布产物就绪后发 publish/requested 交给 publishers 域。
+"""
+
+from __future__ import annotations
+
+from ..core.contracts import Message
+
+DOMAIN = "scheduler"
+
+
+class JobStatusChanged(Message):
+    """任务状态流转:queued|running|succeeded|failed|cancelled。"""
+
+    job_id: str
+    status: str
+    task_type: str = ""
+
+
+class JobProgress(Message):
+    """任务阶段进度。"""
+
+    job_id: str
+    stage: str
+    percent: float
+
+
+class JobPublishState(Message):
+    """发布生命周期遥测(独立于任务状态):pending → published | failed | discarded。
+    发布态每次变化(回流聚合/丢弃)发一次;持久事实在 jobs 行 publish_* 列。
+    发布失败不改变任务 succeeded。"""
+
+    job_id: str
+    state: str
+    platform: str = ""
+    detail: str = ""
+
+
+class JobDeleted(Message):
+    """任务行已删除(持久):跨域清理的协作信号——task 域订阅后清该 job 的
+    检查点行(task_job_checkpoints 归 task,写权随目录,scheduler 无权代删)。"""
+
+    job_id: str
+    task_type: str = ""
+
+
+class PublishRequested(Message):
+    """产物就绪,请求发布:载荷即引擎 publish_data 包(目标解析已在 scheduler
+    侧完成——connection_id > channel_id 规则不变,packet.platform 定位账号)。
+    一条消息 = 一个平台目标的一次投稿(多目标发多条,dedup 每平台一次)。"""
+
+    job_id: str
+    platform: str = ""                # douyin / kuaishou / xiaohongshu / shipinhao …
+    packet: dict = {}                 # 引擎 publish_data 包(文件路径已转绝对)
+    connection_id: str = ""
+    channel_id: str = ""
+
+
+PUBLISHES = {
+    "scheduler/job/status_changed": JobStatusChanged,
+    "scheduler/job/progress": JobProgress,
+    "scheduler/job/publish_state": JobPublishState,
+    "scheduler/job/deleted": JobDeleted,
+    "scheduler/publish/requested": PublishRequested,
+}
+
+EPHEMERAL = {
+    "scheduler/job/progress",        # 纯遥测:高频进度心跳
+    "scheduler/job/publish_state",   # 遥测通知:持久事实在 jobs 行的 publish_* 列
+}
+
+SUBSCRIBES = {
+    "web/job/requested": "on_job_requested",
+    "web/job/cancel_requested": "on_job_cancel",
+    "web/job/delete_requested": "on_job_delete",
+    "web/job/republish_requested": "on_job_republish",
+    "web/job/publish_discard_requested": "on_publish_discard",
+    "web/channel/targets_edit_requested": "on_channel_targets_edit",
+    "daemons/schedule/due": "on_schedule_due",
+    "daemons/monitor/discovered": "on_monitor_discovered",
+    "publishers/publish/finished": "on_publish_finished",
+}

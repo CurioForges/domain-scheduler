@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,22 @@ from ..header import PublishRequested
 _JOBS_DIR = Path("data/jobs")
 _CONN_TABLE = "platform_adapters_connections"
 _TARGETS_TABLE = "scheduler_channel_targets"
+
+_YTID_PATTERNS = (
+    r"(?:youtube\.com/watch\?v=)([A-Za-z0-9_-]{6,})",
+    r"(?:youtu\.be/)([A-Za-z0-9_-]{6,})",
+    r"(?:youtube\.com/shorts/)([A-Za-z0-9_-]{6,})",
+)
+
+
+def _extract_youtube_video_id(source_url: str) -> str | None:
+    """从源 URL 提取 YouTube 视频 ID(日报 digest:// 等非视频源返回 None)。"""
+    s = str(source_url or "").strip()
+    for p in _YTID_PATTERNS:
+        m = re.search(p, s)
+        if m:
+            return str(m.group(1))
+    return None
 
 
 class PublishFailedError(RuntimeError):
@@ -168,9 +185,15 @@ class PublishService:
         orig_video = self._abs(str(outputs.get("orig_video") or ""))
         if orig_video:
             parts.append({"title": "原版", "path": orig_video})
+        # 原视频出处:只附 ID(YouTube 全链接属站外外链,B站审核敏感);翻译视频专属
+        # ——源为 digest:// 等非 YouTube(日报)时提取不到 ID,自然不追加。
+        description = str(outputs.get("generated_description") or "")
+        yt_id = _extract_youtube_video_id(source_url)
+        if yt_id and f"原视频ID：{yt_id}" not in description:
+            description = (description + f"\n\n原视频ID：{yt_id}").strip()
         return {
             "titles": {"short": short, "long": title},
-            "description": str(outputs.get("generated_description") or ""),
+            "description": description,
             "tags": [str(t) for t in (outputs.get("generated_tags") or [])],
             "cover": {k: v for k, v in covers.items() if v},
             "is_portrait": is_portrait,

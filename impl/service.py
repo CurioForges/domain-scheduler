@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 import time
 import uuid
 from typing import Any, Optional
@@ -29,8 +28,8 @@ from ... import logger
 from ...core import Window
 from ...core.storage import StorageHub, StoreWindow
 from .. import registry
-from ..header import JobDeleted, JobProgress, JobPublishState, JobStatusChanged
-from ..registry import JobCancelled
+from ..header import (JobDeleted, JobProgress, JobPublishState, JobStatusChanged,
+                      RunCancel, RunRequested)
 from ..schema import ChannelTargets
 
 _TABLE = "scheduler_jobs"
@@ -49,24 +48,6 @@ class JobStatus:
 _TERMINAL = (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED)
 
 
-class RunContext:
-    """交给 runner 的执行上下文(worker 线程内使用;进度经线程安全通道回主循环)。"""
-
-    def __init__(self, service: "JobSchedulerService", job_id: str,
-                 loop: asyncio.AbstractEventLoop) -> None:
-        self._svc = service
-        self._job_id = job_id
-        self._loop = loop
-
-    def progress(self, percent: float, message: str = "") -> None:
-        asyncio.run_coroutine_threadsafe(
-            self._svc._report_progress(self._job_id, float(percent), message),
-            self._loop).result(timeout=30)
-
-    def should_cancel(self) -> bool:
-        return self._svc._is_cancel_requested(self._job_id)
-
-
 class JobSchedulerService:
     """任务的一生:建立(idle)→ 启动(queued)→ worker(running)→ 终态。"""
 
@@ -81,8 +62,9 @@ class JobSchedulerService:
         self._active_job_id: str | None = None
         self._lock = asyncio.Lock()
         self._create_lock = asyncio.Lock()   # 建任务串行化:并发同 URL 命令的 dedup 不races
-        self._cancel_requested: set[str] = set()
-        self._cancel_guard = threading.Lock()
+        # 执行交接期物:_run_one 发 run_requested 后 await 此处期物,on_job_finished 落
+        # 终态并置结果放行 worker(单串行 worker 任意时刻至多一个在等)
+        self._finished: dict[str, asyncio.Future] = {}
         self._running_reconciled = False
         self._queued_reconciled = False
 
@@ -135,20 +117,6 @@ class JobSchedulerService:
         await self._update(job_id, progress=percent, progress_message=message[:128])
         await self._bus.publish("scheduler/job/progress", JobProgress(
             job_id=job_id, stage=message[:64], percent=percent))
-
-    # ── 取消探针(worker 线程读,主循环写)────────────────────────────────────
-
-    def _mark_cancel(self, job_id: str) -> None:
-        with self._cancel_guard:
-            self._cancel_requested.add(job_id)
-
-    def _clear_cancel(self, job_id: str) -> None:
-        with self._cancel_guard:
-            self._cancel_requested.discard(job_id)
-
-    def _is_cancel_requested(self, job_id: str) -> bool:
-        with self._cancel_guard:
-            return job_id in self._cancel_requested
 
     # ── 建立与启动(旧 create_job / start_pipeline 语义)──────────────────────
 
@@ -209,23 +177,24 @@ class JobSchedulerService:
                 raise ValueError("任务已在队列中")
             self._pending.add(job_id)
             position = len(self._pending)
-        self._clear_cancel(job_id)
         await self._set_status(job_id, JobStatus.QUEUED, None, row["task_type"])
         await self._queue.put(job_id)
         return {"ok": True, "job_id": job_id, "queue_position": position,
                 "active_job_id": self._active_job_id}
 
     async def cancel_job(self, job_id: str) -> dict[str, Any]:
-        """queued → 直接 cancelled(worker 跳过);running → 置探针协作取消。"""
+        """queued → 直接 cancelled(worker 跳过);running → 发 cancel_signal 让 task 协作取消。"""
         row = await self.get_job(job_id)
         if row is None:
             raise ValueError(f"任务不存在: {job_id}")
-        self._mark_cancel(job_id)
         if row["status"] == JobStatus.QUEUED:
             async with self._lock:
                 self._pending.discard(job_id)
             await self._set_status(job_id, JobStatus.CANCELLED, None, row["task_type"])
             return {"ok": True, "status": JobStatus.CANCELLED}
+        if row["status"] == JobStatus.RUNNING:
+            # 执行在 task 域:发信号,task 置本地取消标志,runner 探针命中即抛 JobCancelled
+            await self._bus.publish("scheduler/job/cancel_signal", RunCancel(job_id=job_id))
         return {"ok": True, "status": row["status"], "cancel_requested": True}
 
     async def delete_job(self, job_id: str) -> dict[str, Any]:
@@ -239,7 +208,6 @@ class JobSchedulerService:
         if row["status"] == JobStatus.QUEUED:
             async with self._lock:
                 self._pending.discard(job_id)
-        self._clear_cancel(job_id)                   # 清掉可能残留的取消探针
         await self._store.delete(_TABLE, row["id"])
         # 跨域清理走消息(写权随目录):task 域订阅后清该 job 的检查点行
         await self._bus.publish("scheduler/job/deleted", JobDeleted(
@@ -279,7 +247,6 @@ class JobSchedulerService:
                 if jid in self._pending:
                     continue
                 self._pending.add(jid)
-            self._clear_cancel(jid)
             await self._queue.put(jid)
             requeued.append(jid)
         if requeued:
@@ -312,38 +279,81 @@ class JobSchedulerService:
         if row is None or row["status"] != JobStatus.QUEUED:
             return                                    # 过期队列项(取消/退出/删除)跳过
         task_type = row["task_type"]
-        entry = registry.get(task_type)
         # 运行前重置发布态(旧 worker 语义)
         await self._update(job_id, publish_status="pending", publish_error="",
                            published_at=None)
         await self._set_status(job_id, JobStatus.RUNNING, None, task_type)
         self._active_job_id = job_id
-        ctx = RunContext(self, job_id, asyncio.get_running_loop())
+        # 执行交接:发 run_requested 给 task 域领取,await finished 期物(on_job_finished
+        # 落终态后置结果)。串行不变——未回 finished 绝不取下一个。
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._finished[job_id] = fut
         try:
-            run_mode = entry.infer_run_mode(row) if entry.infer_run_mode else "full"
-            row["run_mode"] = run_mode
-            result = await asyncio.to_thread(entry.runner, row, ctx)
-            extra: dict[str, Any] = {}
-            if isinstance(result, dict) and result.get("video_duration_sec"):
-                extra["video_duration_sec"] = float(result["video_duration_sec"])
-            if extra:
-                await self._update(job_id, **extra)
-            await self._set_status(job_id, JobStatus.SUCCEEDED, None, task_type)
-            if self._publish is not None:
-                # 发布出闸独立于任务终态(旧语义:发布失败不改 succeeded)
-                asyncio.create_task(self._publish_after_success(job_id),
-                                    name=f"publish-{job_id[:8]}")
-        except JobCancelled:
-            await self._set_status(job_id, JobStatus.CANCELLED, None, task_type)
-            logger.info("任务已取消 job=%s", job_id[:8],
-                        layer="SCHEDULER", component="Scheduler")
-        except Exception as exc:  # noqa: BLE001 — 任务失败显式落库
-            await self._set_status(job_id, JobStatus.FAILED, str(exc)[:2000], task_type)
-            logger.error("任务失败 job=%s err=%s", job_id[:8], exc,
-                         layer="SCHEDULER", component="Scheduler")
-        finally:
+            await self._bus.publish("scheduler/job/run_requested", RunRequested(
+                job_id=job_id, task_type=task_type, row=row))
+        except Exception as exc:  # noqa: BLE001 — 派发失败即任务失败(不 await 悬空期物)
+            self._finished.pop(job_id, None)
             self._active_job_id = None
-            self._clear_cancel(job_id)
+            await self._set_status(job_id, JobStatus.FAILED,
+                                   f"执行派发失败: {exc}"[:2000], task_type)
+            logger.error("任务派发失败 job=%s err=%s", job_id[:8], exc,
+                         layer="SCHEDULER", component="Scheduler")
+            return
+        try:
+            await fut
+        finally:
+            self._finished.pop(job_id, None)
+            self._active_job_id = None
+
+    async def on_job_finished(self, env: Any) -> None:
+        """执行终态回流(task→scheduler):落终态 + succeeded 触发发布出闸 + 放行 worker。
+
+        at-most-once(finished 声明 EPHEMERAL):此 handler **有副作用**(succeeded 触发
+        发布出闸),不可幂等重放——故不走重试。worker 的放行靠 `finally._resolve` 兜底:
+        即便落终态中途抛错也必放行(遗留态由重启对账收敛),与旧内联 worker 的容错等价
+        (异常不吞掉后续任务),绝不让一次落库失败把整条串行队列钉死。"""
+        p = env.payload
+        job_id = p.job_id
+        try:
+            row = await self.get_job(job_id)
+            if row is None:
+                return
+            task_type = row.get("task_type") or ""
+            if row["status"] in _TERMINAL:
+                return                       # 已终态(乱序/重复)——不重复落终态/重复出闸
+            if p.outcome == "succeeded":
+                if isinstance(p.result, dict) and p.result.get("video_duration_sec"):
+                    await self._update(
+                        job_id, video_duration_sec=float(p.result["video_duration_sec"]))
+                await self._set_status(job_id, JobStatus.SUCCEEDED, None, task_type)
+                if self._publish is not None:
+                    # 发布出闸独立于任务终态(旧语义:发布失败不改 succeeded)
+                    asyncio.create_task(self._publish_after_success(job_id),
+                                        name=f"publish-{job_id[:8]}")
+            elif p.outcome == "cancelled":
+                await self._set_status(job_id, JobStatus.CANCELLED, None, task_type)
+                logger.info("任务已取消 job=%s", job_id[:8],
+                            layer="SCHEDULER", component="Scheduler")
+            else:
+                await self._set_status(job_id, JobStatus.FAILED,
+                                       (p.error or "")[:2000], task_type)
+                logger.error("任务失败 job=%s err=%s", job_id[:8], p.error,
+                             layer="SCHEDULER", component="Scheduler")
+        except Exception as exc:  # noqa: BLE001 — 落终态失败也必放行 worker,不拖死串行队列
+            logger.error("终态回流处理异常 job=%s err=%s(worker 已放行,遗留态待重启对账)",
+                         job_id[:8], exc, layer="SCHEDULER", component="Scheduler")
+        finally:
+            self._resolve(job_id)
+
+    async def on_job_progress(self, env: Any) -> None:
+        """执行进度回流(task→scheduler):落 jobs.progress 并转发 scheduler/job/progress。"""
+        p = env.payload
+        await self._report_progress(p.job_id, float(p.percent), p.message or "")
+
+    def _resolve(self, job_id: str) -> None:
+        fut = self._finished.get(job_id)
+        if fut is not None and not fut.done():
+            fut.set_result(True)
 
     async def _publish_state_telemetry(self, job_id: str, state: str,
                                        platform: str, detail: str) -> None:

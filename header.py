@@ -27,6 +27,23 @@ class JobProgress(Message):
     percent: float
 
 
+class RunRequested(Message):
+    """执行交接(→task):worker 取到 queued 任务、置 running 后发此消息领取执行。
+    载荷含整行 job(pipeline_params 已反序列化),task 据此查注册表跑管线。
+    VOLATILE:执行不可幂等/不可续跑,at-most-once,崩溃走重启对账,绝不自动重投。"""
+
+    job_id: str
+    task_type: str = ""
+    row: dict = {}
+
+
+class RunCancel(Message):
+    """运行中协作取消(→task):running 任务被取消时发,task 置本地取消标志。
+    VOLATILE:at-most-once 控制信号(丢失=本次取消不生效,用户可重发)。"""
+
+    job_id: str
+
+
 class JobPublishState(Message):
     """发布生命周期遥测(独立于任务状态):pending → published | failed | discarded。
     发布态每次变化(回流聚合/丢弃)发一次;持久事实在 jobs 行 publish_* 列。
@@ -61,6 +78,8 @@ class PublishRequested(Message):
 PUBLISHES = {
     "scheduler/job/status_changed": JobStatusChanged,
     "scheduler/job/progress": JobProgress,
+    "scheduler/job/run_requested": RunRequested,
+    "scheduler/job/cancel_signal": RunCancel,
     "scheduler/job/publish_state": JobPublishState,
     "scheduler/job/deleted": JobDeleted,
     "scheduler/publish/requested": PublishRequested,
@@ -69,6 +88,11 @@ PUBLISHES = {
 EPHEMERAL = {
     "scheduler/job/progress",        # 纯遥测:高频进度心跳
     "scheduler/job/publish_state",   # 遥测通知:持久事实在 jobs 行的 publish_* 列
+}
+
+VOLATILE = {                         # 易失命令(at-most-once,不落账本,但计发布/投递)
+    "scheduler/job/run_requested",   # 执行交接:不可幂等/不可续跑,崩溃走重启对账
+    "scheduler/job/cancel_signal",   # 运行中协作取消
 }
 
 SUBSCRIBES = {
@@ -80,5 +104,7 @@ SUBSCRIBES = {
     "web/channel/targets_edit_requested": "on_channel_targets_edit",
     "daemons/schedule/due": "on_schedule_due",
     "daemons/monitor/discovered": "on_monitor_discovered",
+    "task/job/finished": "on_job_finished",
+    "task/job/progress": "on_job_progress",
     "publishers/publish/finished": "on_publish_finished",
 }

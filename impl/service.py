@@ -52,7 +52,7 @@ class JobSchedulerService:
     """任务的一生:建立(idle)→ 启动(queued)→ worker(running)→ 终态。"""
 
     def __init__(self, bus_win: Window, hub: StorageHub, store_win: StoreWindow,
-                 publish_service: Any = None) -> None:
+                 publish_service: Any = None, task_process: Any = None) -> None:
         self._bus = bus_win
         self._hub = hub
         self._store = store_win
@@ -67,6 +67,11 @@ class JobSchedulerService:
         self._finished: dict[str, asyncio.Future] = {}
         self._running_reconciled = False
         self._queued_reconciled = False
+        # task 执行进程起停(组装点注入鸭子型控制器:async ensure()/stop();None=本地
+        # 线程池形态,零起停)。起停归 scheduler(队列语义拥有者)——派发前 ensure 懒
+        # 拉起,批尾队列排空即 stop 回收(README「task 执行进程」节)。
+        self._task_proc = task_process
+        self._idle_task: asyncio.Task | None = None
 
     # ── 行访问(JSON 列自动(反)序列化)────────────────────────────────────────
 
@@ -289,6 +294,7 @@ class JobSchedulerService:
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._finished[job_id] = fut
         try:
+            await self._ensure_task_process()   # 远程形态:派发前懒拉起执行进程
             await self._bus.publish("scheduler/job/run_requested", RunRequested(
                 job_id=job_id, task_type=task_type, row=row))
         except Exception as exc:  # noqa: BLE001 — 派发失败即任务失败(不 await 悬空期物)
@@ -304,6 +310,61 @@ class JobSchedulerService:
         finally:
             self._finished.pop(job_id, None)
             self._active_job_id = None
+            self._arm_idle_stop()               # 批尾:队列空则起空闲回收计时
+
+    # ── task 执行进程起停(远程形态专用;本地形态 _task_proc=None 全为 no-op)────
+
+    async def _ensure_task_process(self) -> None:
+        """派发前懒拉起执行进程(幂等);顺带取消空闲回收计时(又有活了)。"""
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+            self._idle_task = None
+        if self._task_proc is not None:
+            await self._task_proc.ensure()
+
+    def _arm_idle_stop(self) -> None:
+        """批尾队列已空即停执行进程(完美回收显存/内存)——排空即退,无计时。"""
+        if self._task_proc is None or not self._queue.empty():
+            return
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+        self._idle_task = asyncio.create_task(self._idle_stop_now(),
+                                              name="task-proc-stop")
+
+    async def _idle_stop_now(self) -> None:
+        await asyncio.sleep(0)                  # 让位一拍:同刻入队的新任务先取消本停
+        if not self._queue.empty() or self._active_job_id is not None:
+            return                              # 复查:又有活了,放弃
+        try:
+            await self._task_proc.stop()
+            logger.info("task 队列排空,执行进程已停止回收资源",
+                        layer="SCHEDULER", component="Scheduler")
+        except Exception as exc:  # noqa: BLE001 — 停不掉只告警,下批批尾再试
+            logger.warning("task 执行进程停止失败:%s", exc,
+                           layer="SCHEDULER", component="Scheduler")
+
+    async def on_task_process_exit(self, rc: Any) -> None:
+        """执行进程意外退出(监督器退出监听→组装点接线):把在跑任务落 failed +
+        解期物放行串行队列——故障隔离的收拾半边;配合网关"VOLATILE 断线放弃",
+        旧 run_requested 不会在新进程上复活。"""
+        job_id = self._active_job_id
+        if job_id is None or job_id not in self._finished:
+            logger.warning("task 执行进程意外退出 rc=%s(无在跑任务)", rc,
+                           layer="SCHEDULER", component="Scheduler")
+            return
+        logger.error("task 执行进程意外退出 rc=%s,在跑任务置失败 job=%s", rc,
+                     job_id[:8], layer="SCHEDULER", component="Scheduler")
+        try:
+            row = await self.get_job(job_id)
+            if row is not None and row["status"] not in _TERMINAL:
+                await self._set_status(job_id, JobStatus.FAILED,
+                                       f"任务进程异常退出 rc={rc}",
+                                       row.get("task_type") or "")
+        except Exception as exc:  # noqa: BLE001 — 落库失败也必放行,遗留态重启对账
+            logger.error("崩溃收拾落库失败 job=%s err=%s", job_id[:8], exc,
+                         layer="SCHEDULER", component="Scheduler")
+        finally:
+            self._resolve(job_id)
 
     async def on_job_finished(self, env: Any) -> None:
         """执行终态回流(task→scheduler):落终态 + succeeded 触发发布出闸 + 放行 worker。

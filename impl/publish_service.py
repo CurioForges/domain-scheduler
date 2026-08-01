@@ -92,6 +92,17 @@ class PublishService:
         name = str(data.get("nickname") or data.get("display_name") or "").strip()
         return (provider[len("engine_"):], account_ref, provider, name)
 
+    async def channel_bound(self, channel_id: str) -> bool:
+        """频道是否已绑定发布目标(scheduler_channel_targets.connection_ids 非空)。
+        监控自动建任务时据此定格发布意图:未绑=translate-only(不带 publish_to_platform)。"""
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return False
+        rows = await self._hub.read(_TARGETS_TABLE, kind="targets",
+                                    where="channel_id = ?", params=(cid,), limit=1)
+        conns = (rows[0]["data"].get("connection_ids") or []) if rows else []
+        return any(str(x).strip() for x in conns)
+
     async def _resolve_targets(self, job: dict[str, Any]) -> list[tuple[str, str, str, str]]:
         """按旧优先级解析发布目标,返回去重后的 (platform, account_ref, provider, account_name) 列表。"""
         pp = job.get("pipeline_params") or {}

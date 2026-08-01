@@ -152,9 +152,11 @@ class JobSchedulerService:
                     "connection_id": connection_id, "channel_id": channel_id})
                 publish_payload = json.dumps({"targets": snap}, ensure_ascii=False)
             except Exception as exc:  # noqa: BLE001 — 快照失败不阻塞建任务
-                logger.warning("发布目标快照解析失败(建任务不阻塞,出闸时显式失败)"
-                               "job=%s err=%s", job_id[:8], exc,
-                               layer="SCHEDULER", component="Scheduler")
+                # 建任务时的目标快照只是"将发到哪"的预览;定格不了(如频道未绑定=
+                # 预期态)不是告警事件——出闸处现读现解析才是真失败点。故记 INFO。
+                logger.info("发布目标暂未定格(建任务不阻塞,出闸时现读现解析)"
+                            "job=%s:%s", job_id[:8], exc,
+                            layer="SCHEDULER", component="Scheduler")
         await self._store.insert_row(_TABLE, {
             "job_id": job_id, "video_url": vu, "task_type": task_type,
             "target_lang": target_lang.strip(), "status": JobStatus.IDLE,
@@ -494,10 +496,15 @@ class JobSchedulerService:
         p = env.payload
         if not p.auto_job:          # 仅发现记录(频道未开 auto_job / 首轮 / 超时长)
             return
+        # 发布意图按频道绑定定格:已绑发布目标才带 publish_to_platform(出闸真发);
+        # 未绑=translate-only(纯翻译,不做发布意图)——未绑是中性态,不再让出闸报
+        # "发布失败"。注:意图建时定格,发现时未绑则该条不自动发(之后绑了要发走手动/republish)。
+        params: dict[str, Any] = {"channel_id": p.channel_id}
+        if self._publish is not None and await self._publish.channel_bound(p.channel_id):
+            params["publish_to_platform"] = True
         await self._create_and_start(
             video_url=p.video_url, task_type=p.task_type,   # 频道绑定的任务类型
-            target_lang=p.target_lang,
-            pipeline_params={"publish_to_platform": True, "channel_id": p.channel_id})
+            target_lang=p.target_lang, pipeline_params=params)
 
     async def on_job_republish(self, env: Any) -> None:
         """重试发布:只重走发布出闸,不重跑管线(产物在盘上,maybe_publish 自足)。

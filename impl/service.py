@@ -127,7 +127,7 @@ class JobSchedulerService:
 
     async def create_job(self, *, video_url: str, target_lang: str = "zh",
                          priority: int = 5, pipeline_params: dict | None = None,
-                         task_type: str = "video_translate") -> dict[str, Any]:
+                         task_type: str = "video_translate", domain: str = "") -> dict[str, Any]:
         entry = registry.get(task_type)              # 未注册类型:立即显式失败
         vu = video_url.strip()
         if entry.dedup_by_video_url:
@@ -159,7 +159,8 @@ class JobSchedulerService:
                             layer="SCHEDULER", component="Scheduler")
         await self._store.insert_row(_TABLE, {
             "job_id": job_id, "video_url": vu, "task_type": task_type,
-            "target_lang": target_lang.strip(), "status": JobStatus.IDLE,
+            "target_lang": target_lang.strip(), "domain": str(domain or "").strip(),
+            "status": JobStatus.IDLE,
             "priority": priority,
             "pipeline_params": json.dumps(params, ensure_ascii=False) if params else "",
             "connection_id": connection_id, "channel_id": channel_id,
@@ -504,7 +505,8 @@ class JobSchedulerService:
             params["publish_to_platform"] = True
         await self._create_and_start(
             video_url=p.video_url, task_type=p.task_type,   # 频道绑定的任务类型
-            target_lang=p.target_lang, pipeline_params=params)
+            target_lang=p.target_lang, domain=getattr(p, "domain", "") or "",  # 频道领域→S04 术语层
+            pipeline_params=params)
 
     async def on_job_republish(self, env: Any) -> None:
         """重试发布:只重走发布出闸,不重跑管线(产物在盘上,maybe_publish 自足)。

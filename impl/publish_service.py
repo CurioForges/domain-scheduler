@@ -27,6 +27,7 @@ from ... import logger
 from ...core import Window
 from ...core.storage import StorageHub
 from ..header import PublishRequested
+from ..schema import _norm_target
 
 _JOBS_DIR = Path("data/jobs")
 _CONN_TABLE = "platform_adapters_connections"
@@ -93,42 +94,44 @@ class PublishService:
         return (provider[len("engine_"):], account_ref, provider, name)
 
     async def channel_bound(self, channel_id: str) -> bool:
-        """频道是否已绑定发布目标(scheduler_channel_targets.connection_ids 非空)。
+        """频道是否已绑定发布目标(scheduler_channel_targets.targets 非空)。
         监控自动建任务时据此定格发布意图:未绑=translate-only(不带 publish_to_platform)。"""
         cid = str(channel_id or "").strip()
         if not cid:
             return False
         rows = await self._hub.read(_TARGETS_TABLE, kind="targets",
                                     where="channel_id = ?", params=(cid,), limit=1)
-        conns = (rows[0]["data"].get("connection_ids") or []) if rows else []
-        return any(str(x).strip() for x in conns)
+        targets = (rows[0]["data"].get("targets") or []) if rows else []
+        return any(str((t or {}).get("connection_id", "")).strip() for t in targets)
 
-    async def _resolve_targets(self, job: dict[str, Any]) -> list[tuple[str, str, str, str]]:
-        """按旧优先级解析发布目标,返回去重后的 (platform, account_ref, provider, account_name) 列表。"""
+    async def _resolve_targets(self, job: dict[str, Any]) -> list[dict[str, str]]:
+        """解析发布目标,返回去重后的边列表 [{platform, account_ref, provider, name,
+        visibility, declaration}]。两个来源:任务级 publish_targets(裸 id=默认设置)、
+        频道绑定(边对象=带 per-edge 设置)。"""
         pp = job.get("pipeline_params") or {}
-        refs: list[str] = [str(x).strip() for x in (pp.get("publish_targets") or [])
-                           if str(x).strip()]
-        if not refs and job.get("connection_id"):
-            refs = [str(job["connection_id"])]
-        if not refs and job.get("channel_id"):
-            # 频道绑定:发布时现读 scheduler_channel_targets(旧语义——绑定改动
-            # 对已建未发任务即时生效);未绑定显式失败,禁静默回退。
+        # 来源1:任务级 publish_targets(手动建任务带 per-edge 设置 / 日报裸 id)——_norm_target
+        # 同时吃边对象与裸 id;按 connection_id 过滤空项。
+        edges: list[dict] = [n for x in (pp.get("publish_targets") or [])
+                             if (n := _norm_target(x))["connection_id"]]
+        # 来源2:频道绑定——现读 scheduler_channel_targets(绑定改动对已建未发任务即时生效)
+        if not edges and job.get("channel_id"):
             cid = str(job["channel_id"])
             rows = await self._hub.read(_TARGETS_TABLE, kind="targets",
                                         where="channel_id = ?", params=(cid,), limit=1)
-            refs = [str(x).strip() for x in
-                    ((rows[0]["data"].get("connection_ids") or []) if rows else [])
-                    if str(x).strip()]
-            if not refs:
+            edges = [_norm_target(t) for t in
+                     ((rows[0]["data"].get("targets") or []) if rows else [])]
+            edges = [e for e in edges if e["connection_id"]]
+            if not edges:
                 raise PublishFailedError(
                     f"频道未绑定发布目标 channel_id={cid}(频道监控页可绑定)")
-        if not refs:
+        if not edges:
             raise PublishFailedError(
-                "发布目标缺失:未提供 publish_targets 或 connection_id(禁静默回退)")
+                "发布目标缺失:未提供 publish_targets(禁静默回退)")
 
-        out: list[tuple[str, str, str, str]] = []
+        out: list[dict[str, str]] = []
         seen_platforms: set[str] = set()
-        for ref in refs:
+        for e in edges:
+            ref = e["connection_id"]
             platform, account_ref, provider, name = await self._resolve_connection(ref)
             if platform in seen_platforms:      # 同任务同平台仅投一次(旧语义)
                 logger.warning("同任务命中同平台多个发布目标,跳过重复 job=%s platform=%s ref=%s",
@@ -136,7 +139,9 @@ class PublishService:
                                layer="SCHEDULER", component="Publish")
                 continue
             seen_platforms.add(platform)
-            out.append((platform, account_ref, provider, name))
+            out.append({"platform": platform, "account_ref": account_ref,
+                        "provider": provider, "name": name,
+                        "visibility": e["visibility"], "declaration": e["declaration"]})
         return out
 
     async def targets_snapshot(self, job: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -146,9 +151,9 @@ class PublishService:
         任务即时生效),实发结果按平台覆盖本快照。解析失败向上抛,调用方决定
         是否阻塞(建任务时不阻塞——出闸处才是显式失败点)。"""
         resolved = await self._resolve_targets(job)
-        return {platform: {"status": "pending", "account": account,
-                           "account_name": name, "detail": ""}
-                for platform, account, _provider, name in resolved}
+        return {t["platform"]: {"status": "pending", "account": t["account_ref"],
+                                "account_name": t["name"], "detail": ""}
+                for t in resolved}
 
     # ── 统一 packet(内容全集 + 平台路由章;平台无差别)──────────────────────
     #
@@ -222,14 +227,19 @@ class PublishService:
         }
 
     def build_packet(self, *, platform_type: str, account_ref: str,
-                     outputs: dict[str, Any], source_url: str,
-                     is_portrait: bool) -> dict[str, Any]:
-        """内容全集 + 平台路由章。内容对所有平台一致,platform_type 只用于路由
-        (定位账号),不参与内容裁剪(分区 tid 由引擎经 B站 predict 自决,不进包)。"""
+                     outputs: dict[str, Any], source_url: str, is_portrait: bool,
+                     visibility: str = "", declaration: str = "") -> dict[str, Any]:
+        """内容全集 + 平台路由章 + 该目标边的发布设置(visibility/declaration)。内容对所有
+        平台一致;路由章 platform_type 定位账号;发布设置来自 (频道×账号) 边,是发布参数而非
+        内容裁剪(分区 tid 由引擎经 B站 predict 自决,不进包)。"""
         content = self.build_content_packet(
             outputs=outputs, source_url=source_url, is_portrait=is_portrait)
-        return {"platform": {"type": platform_type, "connection_id": account_ref},
-                **content}
+        packet = {"platform": {"type": platform_type, "connection_id": account_ref}, **content}
+        if visibility:
+            packet["visibility"] = visibility
+        if declaration:
+            packet["declaration"] = declaration
+        return packet
 
     # ── 出闸(worker 成功后调用;失败只写发布态,不改任务终态)────────────────
 
@@ -264,18 +274,22 @@ class PublishService:
                 is_portrait=h > w > 0)
             prior = ((job.get("publish_payload") or {}).get("targets") or {})
             sent: list[tuple[str, str, str]] = []
-            for platform, account_ref, provider, name in targets:
+            for t in targets:
+                platform, account_ref, provider, name = (
+                    t["platform"], t["account_ref"], t["provider"], t["name"])
                 if (prior.get(platform) or {}).get("status") == "published":
                     logger.info("跳过已发布平台 job=%s platform=%s(逐目标幂等,防重复投稿)",
                                 job_id[:8], platform,
                                 layer="SCHEDULER", component="Publish")
                     continue
+                # 该目标边的发布设置注入 packet(内容全集平台无差别,发布设置逐边而异)
                 packet = {"platform": {"type": platform, "connection_id": account_ref},
+                          "visibility": t["visibility"], "declaration": t["declaration"],
                           **content}
                 await self._bus.publish("scheduler/publish/requested", PublishRequested(
                     job_id=job_id, platform=platform, packet=packet))
-                logger.info("发布请求出闸 job=%s → %s(账号 %s)",
-                            job_id[:8], provider, account_ref,
+                logger.info("发布请求出闸 job=%s → %s(账号 %s,可见性=%s 声明=%s)",
+                            job_id[:8], provider, account_ref, t["visibility"], t["declaration"],
                             layer="SCHEDULER", component="Publish")
                 sent.append((platform, account_ref, name))
             return sent

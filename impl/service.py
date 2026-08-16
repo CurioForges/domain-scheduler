@@ -30,7 +30,7 @@ from ...core.storage import StorageHub, StoreWindow
 from .. import registry
 from ..header import (JobDeleted, JobProgress, JobPublishState, JobStatusChanged,
                       RunCancel, RunRequested)
-from ..schema import ChannelTargets
+from ..schema import ChannelTargets, _norm_target
 
 _TABLE = "scheduler_jobs"
 _TARGETS_TABLE = "scheduler_channel_targets"
@@ -137,8 +137,6 @@ class JobSchedulerService:
                         "deduped": True}
         params = dict(pipeline_params or {})
         channel_id = str(params.pop("channel_id", "") or "").strip()
-        connection_id = str(params.pop("connection_id", "")
-                            or params.pop("connectionId", "") or "").strip()
         job_id = str(uuid.uuid4())
         now = time.time()
         # 建任务时定格发布目标快照(publish_payload.targets,pending 占位):前端
@@ -149,7 +147,7 @@ class JobSchedulerService:
             try:
                 snap = await self._publish.targets_snapshot({
                     "job_id": job_id, "pipeline_params": params,
-                    "connection_id": connection_id, "channel_id": channel_id})
+                    "channel_id": channel_id})
                 publish_payload = json.dumps({"targets": snap}, ensure_ascii=False)
             except Exception as exc:  # noqa: BLE001 — 快照失败不阻塞建任务
                 # 建任务时的目标快照只是"将发到哪"的预览;定格不了(如频道未绑定=
@@ -163,7 +161,7 @@ class JobSchedulerService:
             "status": JobStatus.IDLE,
             "priority": priority,
             "pipeline_params": json.dumps(params, ensure_ascii=False) if params else "",
-            "connection_id": connection_id, "channel_id": channel_id,
+            "channel_id": channel_id,
             "publish_payload": publish_payload,
             "created_at": now, "updated_at": now,
         })
@@ -559,27 +557,37 @@ class JobSchedulerService:
                     layer="SCHEDULER", component="Scheduler")
 
     async def on_channel_targets_edit(self, env: Any) -> None:
-        """频道→发布目标绑定编辑:整行置换,空列表=解绑(发布时现读,见 publish_service)。"""
+        """频道→发布目标绑定编辑:整行置换,空=解绑(发布时现读,见 publish_service)。
+
+        兼容 targets(新:边对象带 per-edge 设置)与 connection_ids(旧:裸 id 列表)两种载荷;
+        ChannelTargets 校验器统一归一(每账号去重保序,补全 visibility/declaration 默认)。"""
         p = env.payload
-        # dict.fromkeys:去重且保序(前端混型/重复提交的最后防线)
-        ids = list(dict.fromkeys(
-            str(x).strip() for x in (p.connection_ids or []) if str(x).strip()))
+        raw = getattr(p, "targets", None)
+        if raw is None:                                    # 旧前端载荷兜底
+            raw = [{"connection_id": x} for x in (getattr(p, "connection_ids", None) or [])]
+        # 按 connection_id 去重保序(前端混型/重复提交的最后防线)
+        by_id: dict[str, dict] = {}
+        for t in raw:
+            n = _norm_target(t)
+            if n["connection_id"]:
+                by_id[n["connection_id"]] = n
+        targets = list(by_id.values())
         rows = await self._hub.read(_TARGETS_TABLE, where="channel_id = ?",
                                     params=(p.channel_id,))
-        if not ids:
+        if not targets:
             for r in rows:
                 await self._store.delete(_TARGETS_TABLE, r["id"])
             logger.info("频道发布目标解绑 channel_id=%s", p.channel_id,
                         layer="SCHEDULER", component="Scheduler")
             return
-        rec = ChannelTargets(channel_id=p.channel_id, connection_ids=ids)
+        rec = ChannelTargets(channel_id=p.channel_id, targets=targets)
         if rows:
             await self._store.update(_TARGETS_TABLE, rows[0]["id"], rec)
             for r in rows[1:]:      # 历史脏数据兜底:同频道只留一行
                 await self._store.delete(_TARGETS_TABLE, r["id"])
         else:
             await self._store.insert(_TARGETS_TABLE, "targets", rec)
-        logger.info("频道发布目标绑定 channel_id=%s targets=%d", p.channel_id, len(ids),
+        logger.info("频道发布目标绑定 channel_id=%s targets=%d", p.channel_id, len(targets),
                     layer="SCHEDULER", component="Scheduler")
 
     async def on_publish_finished(self, env: Any) -> None:

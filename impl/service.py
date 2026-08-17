@@ -559,12 +559,10 @@ class JobSchedulerService:
     async def on_channel_targets_edit(self, env: Any) -> None:
         """频道→发布目标绑定编辑:整行置换,空=解绑(发布时现读,见 publish_service)。
 
-        兼容 targets(新:边对象带 per-edge 设置)与 connection_ids(旧:裸 id 列表)两种载荷;
-        ChannelTargets 校验器统一归一(每账号去重保序,补全 visibility/declaration 默认)。"""
+        载荷 targets = 边对象列表 [{connection_id, visibility, declaration}];ChannelTargets 校验器
+        归一(补全 visibility/declaration 默认)。"""
         p = env.payload
-        raw = getattr(p, "targets", None)
-        if raw is None:                                    # 旧前端载荷兜底
-            raw = [{"connection_id": x} for x in (getattr(p, "connection_ids", None) or [])]
+        raw = p.targets
         # 按 connection_id 去重保序(前端混型/重复提交的最后防线)
         by_id: dict[str, dict] = {}
         for t in raw:

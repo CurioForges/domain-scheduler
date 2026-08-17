@@ -43,21 +43,19 @@ class ChannelTargets(Record):
     归属本域而非 daemons:旧 channel_publish_targets 属发布链——监控只管"发现",
     发什么账号是调度/发布的事。**``targets`` 每项 = 一条 (频道×账号) 边**,除 connection_id
     (引用 platform_adapters_connections 行 id)外带该边专属发布设置(visibility/declaration)
-    ——同账号跨频道可各配不同可见性。发布时现读现解析,引用失效由解析处显式失败(不做账号删除级联)。
-    旧行的 ``connection_ids: list[str]`` 由校验器迁移为默认设置的 targets。"""
+    ——同账号跨频道可各配不同可见性。发布时现读现解析,引用失效由解析处显式失败(不做账号删除级联)。"""
 
     channel_id: str
     targets: list[dict] = Field(default_factory=list)  # [{connection_id, visibility, declaration}]
 
     @model_validator(mode="before")
     @classmethod
-    def _migrate_and_norm(cls, data: Any) -> Any:
+    def _norm_targets(cls, data: Any) -> Any:
+        """归一每条边:补 visibility/declaration 默认、过滤空 connection_id。
+        (旧 connection_ids 行已一次性迁移入库,兼容分支已删——遇残留旧行由 extra=forbid 显式炸出。)"""
         if not isinstance(data, dict):
             return data
         data = dict(data)
-        if "targets" not in data and "connection_ids" in data:   # 旧行:id 列表 → 边对象
-            data["targets"] = list(data.get("connection_ids") or [])
-        data.pop("connection_ids", None)
         data["targets"] = [n for t in (data.get("targets") or [])
                            if (n := _norm_target(t))["connection_id"]]
         return data

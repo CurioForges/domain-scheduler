@@ -27,7 +27,7 @@ from ... import logger
 from ...core import Window
 from ...core.storage import StorageHub
 from ..header import PublishRequested
-from ..schema import _norm_target
+from ..schema import ChannelTargets, _norm_target
 
 _JOBS_DIR = Path("data/jobs")
 _CONN_TABLE = "platform_adapters_connections"
@@ -101,7 +101,9 @@ class PublishService:
             return False
         rows = await self._hub.read(_TARGETS_TABLE, kind="targets",
                                     where="channel_id = ?", params=(cid,), limit=1)
-        targets = (rows[0]["data"].get("targets") or []) if rows else []
+        # 经 ChannelTargets 模型读(迁移旧 connection_ids → targets 边对象);直接读原始
+        # data["targets"] 会漏掉边对象化之前存的旧行(只有 connection_ids)→ 误判未绑定。
+        targets = ChannelTargets.model_validate(rows[0]["data"]).targets if rows else []
         return any(str((t or {}).get("connection_id", "")).strip() for t in targets)
 
     async def _resolve_targets(self, job: dict[str, Any]) -> list[dict[str, str]]:
@@ -118,9 +120,9 @@ class PublishService:
             cid = str(job["channel_id"])
             rows = await self._hub.read(_TARGETS_TABLE, kind="targets",
                                         where="channel_id = ?", params=(cid,), limit=1)
-            edges = [_norm_target(t) for t in
-                     ((rows[0]["data"].get("targets") or []) if rows else [])]
-            edges = [e for e in edges if e["connection_id"]]
+            # 经模型读:迁移旧 connection_ids 行 + 归一;直接读原始 targets 会漏旧行(见 channel_bound)
+            edges = ChannelTargets.model_validate(rows[0]["data"]).targets if rows else []
+            edges = [e for e in edges if e.get("connection_id")]
             if not edges:
                 raise PublishFailedError(
                     f"频道未绑定发布目标 channel_id={cid}(频道监控页可绑定)")

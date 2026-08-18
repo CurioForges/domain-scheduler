@@ -67,7 +67,6 @@ TABLES = {
             "video_url": "TEXT NOT NULL",
             "task_type": "TEXT NOT NULL DEFAULT 'video_translate'",
             "target_lang": "TEXT DEFAULT 'zh'",
-            "domain": "TEXT DEFAULT ''",                     # 频道领域 slug(S04 术语层按域;空=通用池)
             "status": "TEXT NOT NULL DEFAULT 'idle'",        # idle|queued|running|succeeded|failed|cancelled
             "priority": "INTEGER DEFAULT 5",
             "error_msg": "TEXT DEFAULT ''",

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from ..core.contracts import Message
+from atelier_core.core.contracts import Message
 
 DOMAIN = "scheduler"
 

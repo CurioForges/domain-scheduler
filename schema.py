@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from ..core.contracts import Record
+from atelier_core.core.contracts import Record
 
 DOMAIN = "scheduler"
 

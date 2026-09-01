@@ -24,9 +24,9 @@ import time
 import uuid
 from typing import Any, Optional
 
-from ... import logger
-from ...core import Window
-from ...core.storage import StorageHub, StoreWindow
+from atelier_core.core import logger
+from atelier_core.core import Window
+from atelier_core.core.storage import StorageHub, StoreWindow
 from .. import registry
 from ..header import (JobDeleted, JobProgress, JobPublishState, JobStatusChanged,
                       RunCancel, RunRequested)

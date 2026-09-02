@@ -1,0 +1,46 @@
+name: 同步变体子模块
+on:
+  push:
+    branches: [master, main]
+    paths-ignore: ['.forgejo/**']
+
+jobs:
+  bump-variants:
+    runs-on: ubuntu-latest
+    container:
+      image: node:lts
+    steps:
+      - name: bump
+        env:
+          TOKEN: ${{ secrets.ATELIER }}
+        run: |
+          set -uo pipefail
+          git config --global user.name  "atelier-bot"
+          git config --global user.email "atelier-bot@hurcaguari.top"
+          # 单条 insteadOf:公网 forgejo URL(变体本体 + .gitmodules 子模块)→ LAN+token,绕 WAF
+          git config --global url."http://Carnation:${TOKEN}@debian.lan:3257/".insteadOf "https://forgejo.hurcaguari.top/"
+          PROVIDER="${GITHUB_REPOSITORY:-unknown}"
+          rc=0
+          for V in atelier-studio atelier-reel-solo atelier-reel-creator; do
+            echo "::group::$V"; ok=0
+            for attempt in 1 2 3; do
+              rm -rf "/tmp/$V"
+              git clone -q "https://forgejo.hurcaguari.top/Carnation/$V.git" "/tmp/$V" || { echo "clone 失败"; break; }
+              cd "/tmp/$V"
+              git submodule sync -q --recursive
+              git config -f .gitmodules --get-regexp 'submodule\..*\.url' | while read -r key url; do
+                case "$url" in *forgejo.hurcaguari.top*|*debian.lan*)
+                  name="${key#submodule.}"; name="${name%.url}"
+                  path="$(git config -f .gitmodules --get "submodule.${name}.path")"
+                  git submodule update -q --init --remote -- "$path" ;; esac
+              done
+              if git diff --quiet; then echo "$V 无变化"; ok=1; cd /; break; fi
+              git add -A
+              git commit -q -m "chore(auto): 同步子模块到最新（触发: ${PROVIDER}）"
+              if git push -q origin HEAD:master 2>/dev/null; then echo "已推 $V"; ok=1; cd /; break; fi
+              echo "$V push 冲突,重试 $attempt"; cd /
+            done
+            [ "$ok" = 1 ] || { echo "$V 未完成"; rc=1; }
+            echo "::endgroup::"
+          done
+          exit $rc

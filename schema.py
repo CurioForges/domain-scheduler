@@ -42,8 +42,9 @@ class ChannelTargets(Record):
 
     归属本域而非 daemons:旧 channel_publish_targets 属发布链——监控只管"发现",
     发什么账号是调度/发布的事。**``targets`` 每项 = 一条 (频道×账号) 边**,除 connection_id
-    (引用 platform_adapters_connections 行 id)外带该边专属发布设置(visibility/declaration)
-    ——同账号跨频道可各配不同可见性。发布时现读现解析,引用失效由解析处显式失败(不做账号删除级联)。"""
+    (**值 = publishers 账号业务键 account_key "平台:uid"**;去 engine_ 镜像后账号身份直用真源键,
+    字段名沿用 connection_id 未改)外带该边专属发布设置(visibility/declaration)——同账号跨频道
+    可各配不同可见性。发布时现读现解析 publishers_accounts,引用失效由解析处显式失败(不级联)。"""
 
     channel_id: str
     targets: list[dict] = Field(default_factory=list)  # [{connection_id, visibility, declaration}]

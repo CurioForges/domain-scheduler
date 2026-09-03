@@ -30,7 +30,7 @@ from ..header import PublishRequested
 from ..schema import ChannelTargets, _norm_target
 
 _JOBS_DIR = Path("data/jobs")
-_CONN_TABLE = "platform_adapters_connections"
+_ACCOUNTS_TABLE = "publishers_accounts"          # 发布账号真源(publishers 进程域直写枢纽)
 _TARGETS_TABLE = "scheduler_channel_targets"
 
 _YTID_PATTERNS = (
@@ -64,34 +64,26 @@ class PublishService:
     # ── 目标解析(旧 _publish_to_targets 的优先级与去重语义)──────────────────
 
     async def _resolve_connection(self, ref: str) -> tuple[str, str, str, str]:
-        """连接引用 → (platform_type, account_ref, provider, account_name)。
+        """账号引用 → (platform_type, account_ref, provider, account_name)。
 
-        ref 兼容两种形态:信封行 id(纯数字,#9 迁移后的规范形态)或引擎
-        account_key("douyin:uid",设置页手填的过渡形态)。解析不到显式报错。
-        account_name = 昵称/显示名(供发布账本展示;account_ref 是 uid,不适合
-        直接给人看)。"""
-        row = None
-        if ref.isdigit():
-            rows = await self._hub.read(_CONN_TABLE, where="id = ?",
-                                        params=(int(ref),), limit=1)
-            row = rows[0] if rows else None
+        **单一真源 = publishers_accounts**(publishers 进程域直写枢纽;已去掉旧
+        platform_adapters engine_ 镜像双存)。ref = account_key("douyin:uid",绑定/
+        publish_targets 存的身份);兼容裸 uid(设置页手填)。解析不到显式报错。
+        provider 保留 "engine_<platform>" 形态(发布账本/前端沿用),account_ref=uid。"""
+        rows = await self._hub.read(_ACCOUNTS_TABLE, kind="account",
+                                    where="key = ?", params=(ref,), limit=1)
+        row = rows[0] if rows else None
+        if row is None:                                   # 兼容:ref 为裸 uid → 匹配 account_id
+            allrows = await self._hub.read(_ACCOUNTS_TABLE, kind="account", limit=500)
+            row = next((r for r in allrows
+                        if str(r["data"].get("account_id")) == str(ref)), None)
         if row is None:
-            rows = await self._hub.read(
-                _CONN_TABLE, kind="connection",
-                where="provider LIKE 'engine_%'", limit=500)
-            row = next((r for r in rows
-                        if r["data"].get("access_token") == ref), None)
-        if row is None:
-            raise PublishFailedError(f"未找到连接记录 connection={ref}")
-        data = row["data"]
-        provider = str(data.get("provider") or "")
-        if not provider.startswith("engine_"):
-            raise PublishFailedError(
-                f"不支持的发布 provider={provider}(B站直连已弃用,发布只走引擎)")
-        tok = str(data.get("access_token") or "")
-        account_ref = tok.split(":", 1)[1] if ":" in tok else tok
-        name = str(data.get("nickname") or data.get("display_name") or "").strip()
-        return (provider[len("engine_"):], account_ref, provider, name)
+            raise PublishFailedError(f"未找到发布账号 account={ref}(publishers_accounts)")
+        d = row["data"]
+        platform = str(d.get("platform") or "")
+        account_ref = str(d.get("account_id") or "")
+        name = str(d.get("name") or "").strip()
+        return (platform, account_ref, f"engine_{platform}", name)
 
     async def channel_bound(self, channel_id: str) -> bool:
         """频道是否已绑定发布目标(scheduler_channel_targets.targets 非空)。

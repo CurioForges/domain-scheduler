@@ -499,6 +499,9 @@ class JobSchedulerService:
         # 未绑=translate-only(纯翻译,不做发布意图)——未绑是中性态,不再让出闸报
         # "发布失败"。注:意图建时定格,发现时未绑则该条不自动发(之后绑了要发走手动/republish)。
         params: dict[str, Any] = {"channel_id": p.channel_id}
+        # 频道绑定的每任务开关继承进自动任务(唱检/封面产出)——与手动新建同一 pipeline_params 面。
+        params["singing_detect"] = bool(getattr(p, "singing_detect", True))
+        params["cover_generate"] = bool(getattr(p, "cover_generate", True))
         if self._publish is not None and await self._publish.channel_bound(p.channel_id):
             params["publish_to_platform"] = True
         await self._create_and_start(

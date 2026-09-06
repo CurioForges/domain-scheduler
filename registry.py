@@ -60,7 +60,7 @@ def register(task_type: str, runner: Callable[[dict, Any], Optional[dict]], *,
       {name, label, type, required?, default?, help?, options?}
       type ∈ text | select | multiselect | date | bool | publish_targets
       - select/multiselect:options=[{value,label}] 静态候选;
-      - publish_targets:候选动态(前端查 platform_adapters_connections 填充),多选可留空;
+      - publish_targets:候选动态(前端查 publishers_accounts 真源填充),多选可留空;
       - date:前端日期选择器,提交字符串值。
     提交时前端组装:视频类字段进顶层(video_url/target_lang),其余进 pipeline_params。
     None=该任务类型不可手动创建(不出现在创建下拉)。"""

@@ -217,6 +217,9 @@ class PublishService:
                 outputs, target_key="orig_target_subtitle",
                 source_key="orig_source_subtitle"),
             "source_url": source_url,
+            # 合集子级:源视频所属系列(yt-dlp series;空=无)。父级 collection 在 build_packet 按发布目标补。
+            # 平台无差别:引擎各平台自取——支持子合集的追加,扁平的忽略(通用层零 if platform==)。
+            "subcollection": str(outputs.get("series") or ""),
             "requested_at": int(time.time() * 1000),
         }
 
@@ -266,6 +269,8 @@ class PublishService:
             content = self.build_content_packet(
                 outputs=outputs, source_url=str(job.get("video_url") or ""),
                 is_portrait=h > w > 0)
+            if pp.get("collection"):                          # 发布合集父级(create_job 已定格进 pp;各边同)
+                content["collection"] = str(pp["collection"])
             prior = ((job.get("publish_payload") or {}).get("targets") or {})
             sent: list[tuple[str, str, str]] = []
             for t in targets:

@@ -137,6 +137,17 @@ class JobSchedulerService:
                         "deduped": True}
         params = dict(pipeline_params or {})
         channel_id = str(params.pop("channel_id", "") or "").strip()
+        # 发布合集**父级**定格进 pp(自动+手动统一在此处;后续改频道名不影响已建任务):
+        # 频道 collection_name 覆盖 | 频道名。子级 subcollection(源视频 series)在发布时由内容包携带。
+        # 视频自带的源分组只作子级、不覆盖父级。已显式带 collection 的(如手动指定)不覆盖。
+        if channel_id and not params.get("collection"):
+            crows = await self._hub.read("daemons_channels", where="channel_id = ?",
+                                         params=(channel_id,), limit=1)
+            if crows:
+                coll = (str(crows[0].get("collection_name") or "").strip()
+                        or str(crows[0].get("channel_name") or "").strip())
+                if coll:
+                    params["collection"] = coll
         job_id = str(uuid.uuid4())
         now = time.time()
         # 建任务时定格发布目标快照(publish_payload.targets,pending 占位):前端

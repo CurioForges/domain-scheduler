@@ -67,6 +67,7 @@ class JobSchedulerService:
         self._finished: dict[str, asyncio.Future] = {}
         self._running_reconciled = False
         self._queued_reconciled = False
+        self._pub_reconciled = False
         # task 执行进程起停(组装点注入鸭子型控制器:async ensure()/stop();None=本地
         # 线程池形态,零起停)。起停归 scheduler(队列语义拥有者)——派发前 ensure 懒
         # 拉起,批尾队列排空即 stop 回收(README「task 执行进程」节)。
@@ -270,12 +271,76 @@ class JobSchedulerService:
             logger.warning("检测到重载遗留 queued 任务,已自动归队 count=%d",
                            len(requeued), layer="SCHEDULER", component="Scheduler")
 
+    async def _reconcile_pending_publishes_once(self) -> None:
+        """发布态对账:publish_status 仍 pending 的 job,按 publishers_tasks(持久表)补齐终态。
+
+        为什么需要:发布终态经 publishers/publish/finished 回流;若那条事件在子进程断连/重启
+        窗口丢失(历史曾是 VOLATILE)、或曾被 republish 卡死,job 会永久停在 pending。
+        publishers_tasks 是每个发布任务终态(done/failed)的**持久真相**,以它兜底补账。
+        跨域**只读**(hub.read 全局开放,不违认知隔离);只在启动跑一次,不扰在途任务
+        (在途=publishers_tasks 里是 running,不在 done/failed 集,故其目标维持 pending 不动)。"""
+        if self._pub_reconciled:
+            return
+        self._pub_reconciled = True
+        pend = await self._hub.read(_TABLE, where="publish_status = ?", params=("pending",))
+        if not pend:
+            return
+        try:   # publishers 域的终态任务(跨域只读);status 是可滤列
+            prows = await self._hub.read("publishers_tasks", kind="task",
+                                         where="status IN (?, ?)", params=("done", "failed"))
+        except Exception as exc:  # noqa: BLE001 — 表不存在/读失败不阻塞 worker 启动
+            logger.warning("发布态对账:读 publishers_tasks 失败,跳过 err=%s", exc,
+                           layer="SCHEDULER", component="Scheduler")
+            return
+        # job_id → {platform: (created_at, ok)},每平台取最新终态(两段式接力=last-writer,与运行时一致)
+        by_job: dict[str, dict[str, tuple[float, bool]]] = {}
+        for r in prows:
+            d = r.get("data") or {}
+            if d.get("kind") != "publish":
+                continue
+            jid, plat = str(d.get("job_id") or ""), str(d.get("platform") or "")
+            if not jid or not plat:
+                continue
+            ct, ok = float(d.get("created_at") or 0), d.get("status") == "done"
+            cur = by_job.setdefault(jid, {}).get(plat)
+            if cur is None or ct >= cur[0]:
+                by_job[jid][plat] = (ct, ok)
+        healed = 0
+        for job in pend:
+            jid = job["job_id"]
+            jrow = self._decode(job)
+            payload = dict(jrow.get("publish_payload") or {})
+            targets = dict(payload.get("targets") or {})
+            for plat, (ct, ok) in (by_job.get(jid) or {}).items():
+                ent = dict(targets.get(plat) or {})
+                if ent.get("status") in ("published", "failed"):
+                    continue   # 已有终态账(回流已落)→ 尊重,不覆盖
+                ent["status"] = "published" if ok else "failed"
+                targets[plat] = ent
+            if not targets:
+                continue
+            statuses = [str(t.get("status") or "") for t in targets.values()]
+            agg = ("pending" if "pending" in statuses
+                   else "failed" if "failed" in statuses else "published")
+            if agg == "pending":
+                continue   # 仍有在途目标,保持 pending 不动
+            cols: dict[str, Any] = {"publish_payload": {**payload, "targets": targets},
+                                    "publish_status": agg}
+            if agg == "published":
+                cols["published_at"] = time.time()
+            await self._update(jid, **cols)
+            healed += 1
+        if healed:
+            logger.warning("发布态对账:%d 个 job 曾丢失/卡住终态,已按 publishers_tasks 补齐",
+                           healed, layer="SCHEDULER", component="Scheduler")
+
     # ── worker(单例串行;分发查注册表)────────────────────────────────────────
 
     async def run_worker(self) -> None:
         """组装点 create_task 启动;启动即做一次重启对账。"""
         await self._reconcile_stale_running_once()
         await self._reconcile_orphaned_queued_once()
+        await self._reconcile_pending_publishes_once()
         logger.info("scheduler worker 上岗(已注册管线:%s)",
                     ",".join(registry.registered()) or "无",
                     layer="SCHEDULER", component="Scheduler")
@@ -447,17 +512,28 @@ class JobSchedulerService:
             await self._update(job_id, publish_status="failed",
                                publish_error=str(exc)[:500])
             return
-        if sent:
-            # 逐目标状态占位(pending):回流按平台逐个覆盖,聚合见 on_publish_finished。
-            # 结构性修正:状态从任务级单槽升级为 publish_payload.targets 逐目标账本,
-            # 多目标不再"后到覆盖"、重试不再全量重发。
-            payload = dict(row.get("publish_payload") or {})
-            targets = dict(payload.get("targets") or {})
-            for platform, account, name in sent:
-                targets[platform] = {"status": "pending", "account": account,
-                                     "account_name": name, "detail": ""}
-            await self._update(job_id, publish_payload={**payload, "targets": targets},
-                               publish_status="pending", publish_error="")
+        # 逐目标占位:sent 的目标置 pending(在途),已 published/failed 的既有目标原样保留。
+        # 结构性修正:状态从任务级单槽升级为 publish_payload.targets 逐目标账本,多目标不再
+        # "后到覆盖"、重试不再全量重发。发布态 = **全目标聚合**(有 pending→pending;否则有
+        # failed→failed;否则 published)——不再无条件置 pending,故"重试时目标已全 published、
+        # sent 为空"会正确聚合出 published,不再永久卡 pending(见 on_job_republish)。
+        payload = dict(row.get("publish_payload") or {})
+        targets = dict(payload.get("targets") or {})
+        for platform, account, name in sent:
+            targets[platform] = {"status": "pending", "account": account,
+                                 "account_name": name, "detail": ""}
+        if not targets:
+            return   # 无目标(无发布意图/未绑定):不动发布态
+        statuses = [str(t.get("status") or "") for t in targets.values()]
+        agg = ("pending" if "pending" in statuses
+               else "failed" if "failed" in statuses else "published")
+        cols: dict[str, Any] = {"publish_payload": {**payload, "targets": targets},
+                                "publish_status": agg}
+        if agg == "published":
+            cols["published_at"] = time.time()
+        if agg != "failed":
+            cols["publish_error"] = ""
+        await self._update(job_id, **cols)
 
     # ── 总线订阅处理器(轻量律:只建任务入队,毫秒级)─────────────────────────
 
@@ -544,7 +620,8 @@ class JobSchedulerService:
             logger.error("重试发布:发布出闸未接线 job=%s", job_id[:8],
                          layer="SCHEDULER", component="Scheduler")
             return
-        await self._update(job_id, publish_status="pending", publish_error="")
+        # 不在此无条件置 pending——发布态由 _publish_after_success 按实际 sent 的目标聚合决定
+        # (全已发布被幂等跳过时 sent 为空,聚合出 published,不再卡死 pending;见该方法)。
         logger.info("重试发布 job=%s(产物直发,不重跑管线)", job_id[:8],
                     layer="SCHEDULER", component="Scheduler")
         asyncio.create_task(self._publish_after_success(job_id),

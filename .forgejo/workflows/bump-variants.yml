@@ -2,7 +2,7 @@ name: 同步变体子模块
 on:
   push:
     branches: [master, main]
-    paths-ignore: ['.forgejo/**']
+    paths-ignore: ['.forgejo/**', '.github/**']   # 只改 CI 配置不触发指针同步
 
 jobs:
   bump-variants:
@@ -29,7 +29,8 @@ jobs:
               cd "/tmp/$V"
               git submodule sync -q --recursive
               git config -f .gitmodules --get-regexp 'submodule\..*\.url' | while read -r key url; do
-                case "$url" in *forgejo.hurcaguari.top*|*debian.lan*)
+                # ../x.git = 相对路径子模块(按变体 origin 解析 → 公网 forgejo URL → 上面 insteadOf 转 LAN)
+                case "$url" in ../*|*forgejo.hurcaguari.top*|*debian.lan*)
                   name="${key#submodule.}"; name="${name%.url}"
                   path="$(git config -f .gitmodules --get "submodule.${name}.path")"
                   git submodule update -q --init --remote -- "$path" ;; esac

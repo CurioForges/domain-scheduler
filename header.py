@@ -108,3 +108,6 @@ SUBSCRIBES = {
     "task/job/progress": "on_job_progress",
     "publishers/publish/finished": "on_publish_finished",
 }
+
+# ── 纪律声明(宪法铁律 4,内核 atelier_core.discipline 按 AST 读)──────────────────────
+PUBLIC = ("registry",)          # 任务类型注册表 = 管线插座(管线/task 只碰注册函数与 JobCancelled)

@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from atelier_core.core.contracts import Record
+from pydantic import BaseModel, ConfigDict
 
 DOMAIN = "scheduler"
 
@@ -37,14 +37,15 @@ def _norm_target(t: Any) -> dict:
     }
 
 
-class ChannelTargets(Record):
+class ChannelTargets(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     """频道→发布目标绑定(单行=一个频道的完整目标集;编辑=整行置换)。
 
     归属本域而非 daemons:旧 channel_publish_targets 属发布链——监控只管"发现",
     发什么账号是调度/发布的事。**``targets`` 每项 = 一条 (频道×账号) 边**,除 connection_id
     (**值 = publishers 账号业务键 account_key "平台:uid"**;去 engine_ 镜像后账号身份直用真源键,
     字段名沿用 connection_id 未改)外带该边专属发布设置(visibility/declaration)——同账号跨频道
-    可各配不同可见性。发布时现读现解析 publishers_accounts,引用失效由解析处显式失败(不级联)。"""
+    可各配不同可见性。发布时经 publishers.accounts 解析公开账号，引用失效显式失败(不级联)。"""
 
     channel_id: str
     targets: list[dict] = Field(default_factory=list)  # [{connection_id, visibility, declaration}]
@@ -61,38 +62,4 @@ class ChannelTargets(Record):
                            if (n := _norm_target(t))["connection_id"]]
         return data
 
-TABLES = {
-    "scheduler_jobs": {
-        "columns": {
-            "job_id": "TEXT NOT NULL",                       # UUID(业务主键,唯一索引)
-            "video_url": "TEXT NOT NULL",
-            "task_type": "TEXT NOT NULL DEFAULT 'video_translate'",
-            "target_lang": "TEXT DEFAULT 'zh'",
-            "status": "TEXT NOT NULL DEFAULT 'idle'",        # idle|queued|running|succeeded|failed|cancelled
-            "priority": "INTEGER DEFAULT 5",
-            "error_msg": "TEXT DEFAULT ''",
-            "publish_status": "TEXT DEFAULT 'pending'",      # pending|published|failed|discarded(人工放弃)
-            "published_at": "REAL",
-            "publish_error": "TEXT DEFAULT ''",
-            "publish_payload": "TEXT DEFAULT ''",            # JSON 串
-            "channel_id": "TEXT DEFAULT ''",
-            "pipeline_params": "TEXT DEFAULT ''",            # JSON 串
-            "subtitle_status": "TEXT DEFAULT 'pending'",
-            "chapter_status": "TEXT DEFAULT 'pending'",
-            "post_submit_pending": "TEXT DEFAULT ''",        # JSON 串
-            "progress": "REAL DEFAULT 0",
-            "progress_message": "TEXT DEFAULT ''",
-            "created_at": "REAL NOT NULL",
-            "updated_at": "REAL NOT NULL",
-            "started_at": "REAL",                            # 首次 running 时写
-            "ended_at": "REAL",                              # 进终态时写
-            "video_duration_sec": "REAL",
-        },
-        "indexes": ["job_id", "status", "created_at", "video_url", "task_type"],
-        "unique": ["job_id"],
-    },
-    "scheduler_channel_targets": {
-        "kinds": {"targets": ChannelTargets},
-        "indexes": {"channel_id": "TEXT"},
-    },
-}
+CATEGORIES = ('scheduler_jobs', 'scheduler_channel_targets')

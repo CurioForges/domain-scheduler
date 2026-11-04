@@ -27,9 +27,9 @@ class SchedulerDomain:
         self.service=JobSchedulerService(self.sdk,{},PublishService(self.sdk))
         self.worker=None
         self.checkpoint_cleaner=None
-        from atelier_runtime import logger
+        from atelier_sdk import logger
         logger.detach_console()
-        logging.getLogger(logger.ROOT).addHandler(self.sdk.attach_stdlib_logging())
+        self.sdk.attach_stdlib_logging()
         for name in ('ping','pipeline_registry_update','list','get','submit','retry','cancel','progress','create','start','delete',
                      'stats','trends','breakdown','publish_stats','source_metadata_update'):
             self.sdk.handler(name)(getattr(self,'list_jobs' if name=='list' else name))

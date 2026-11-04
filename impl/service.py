@@ -25,7 +25,7 @@ import uuid
 from weakref import WeakValueDictionary
 from urllib.parse import urlsplit
 from typing import Any, Optional
-from atelier_runtime import logger
+from atelier_sdk import logger
 from ..schema import ChannelTargets, _norm_target
 from ..records import SchedulerRecords
 from ..publish_state import validate_task, merge_task, aggregate, TERMINAL_TASK_STATES, ADMISSION_REJECTIONS, RetryLinkPending

@@ -27,7 +27,7 @@ class SchedulerDomain:
         self.service=JobSchedulerService(self.sdk,{},PublishService(self.sdk))
         self.worker=None
         self.checkpoint_cleaner=None
-        from atelier_core.core import logger
+        from atelier_runtime import logger
         logger.detach_console()
         logging.getLogger(logger.ROOT).addHandler(self.sdk.attach_stdlib_logging())
         for name in ('ping','pipeline_registry_update','list','get','submit','retry','cancel','progress','create','start','delete',
@@ -310,7 +310,13 @@ class SchedulerDomain:
         async def stop():
             await self.close()
             await self.sdk.shutdown()
-        for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,lambda:asyncio.create_task(stop()))
+        def request_stop():
+            asyncio.create_task(stop())
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, request_stop)
+            except NotImplementedError:
+                signal.signal(sig, lambda signum, frame: loop.call_soon_threadsafe(request_stop))
         await self.sdk.run_async(on_start=self.boot,on_close=self.close)
 
 async def main():await SchedulerDomain().serve()

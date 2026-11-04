@@ -18,7 +18,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..schema import ChannelTargets, _norm_target
 from ..records import SchedulerRecords
 from ..publish_state import validate_task, RetryLinkPending

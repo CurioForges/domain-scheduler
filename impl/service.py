@@ -721,8 +721,16 @@ class JobSchedulerService:
             raise ValueError(f'任务不存在: {job_id}')
         await self.records.patch_job(row['id'], {**cols, 'updated_at': time.time()})
 
+    async def _pipelines_active(self) -> bool:
+        """Pipelines presence comes from kernel metadata, never from a business probe message."""
+        try:
+            owner = (await self.sdk.query_runtime(domain='pipelines')).get('domain')
+        except Exception:
+            return False
+        return bool(owner) and owner.get('status') == 'Active'
+
     async def _notify(self, topic, data):
-        if topic == 'scheduler/job/deleted':
+        if topic == 'scheduler/job/deleted' and await self._pipelines_active():
             await self.sdk.request('pipelines.cleanup', 'Durable', data={**data,'reason':'deleted'})
         daemon_target = {'scheduler/job/deleted':'daemons.job_deleted',
                          'scheduler/job/status_changed':'daemons.job_status'}.get(topic)
@@ -734,7 +742,8 @@ class JobSchedulerService:
                 except Exception as exc:
                     self.sdk.logger.error(('任务状态已保存，监控台账回填失败: %s' % (exc)), layer='SCHEDULER', component='Scheduler')
         if topic == 'scheduler/job/cancel_signal':
-            await self.sdk.request('pipelines.cancel', 'Durable', data=data)
+            if await self._pipelines_active():
+                await self.sdk.request('pipelines.cancel', 'Durable', data=data)
             return
         try:
             await self.sdk.request('web.event', 'Ephemeral', data={'type': 'job.changed', 'topic': topic, **data}, timeout=3)

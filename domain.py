@@ -8,8 +8,6 @@ from .impl.service import JobSchedulerService
 from .impl.publish_service import PublishService
 from . import statistics
 
-_UPSTREAM_PROBE_INTERVAL_SEC=30
-_UPSTREAM_FAILURE_LIMIT=4
 
 
 class SchedulerDomain:
@@ -22,7 +20,6 @@ class SchedulerDomain:
         self.pipeline_revision=0
         self.pipeline_stale=True
         self.consumer_epoch=None
-        self.pipeline_watch=None
         self.commands=asyncio.Lock()
         self.service=JobSchedulerService(self.sdk,{},PublishService(self.sdk))
         self.worker=None
@@ -245,7 +242,6 @@ class SchedulerDomain:
             await self.service._reconcile_stale_running_once()
             await self.service._reconcile_orphaned_queued_once()
             self.ready=True
-            self.pipeline_watch=asyncio.create_task(self._pipeline_health_loop(),name='pipeline-health-watch')
             self.worker=asyncio.create_task(self.service.run_worker())
             self.checkpoint_cleaner=asyncio.create_task(self.service.checkpoint_cleanup_loop(),name='checkpoint-cleanup')
             self.sdk.logger.info('scheduler 原生域装配就绪',layer='SCHEDULER',component='Assembly')
@@ -257,45 +253,6 @@ class SchedulerDomain:
         finally:
             self._startup_complete.set()
 
-    async def _pipeline_health_loop(self):
-        misses=0
-        while True:
-            try:
-                try:
-                    owner=(await self.sdk.query_runtime(domain='pipelines')).get('domain')
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    owner=None
-                if not owner or owner.get('status')!='Active':
-                    # Pipelines is not running: skip the business probe so each cycle does not
-                    # produce a target_invalid; cached declarations are simply treated as stale.
-                    self.pipeline_stale=True
-                    misses=0
-                    await asyncio.sleep(_UPSTREAM_PROBE_INTERVAL_SEC)
-                    continue
-                ping=(await self.sdk.request('pipelines.ping','Ephemeral',timeout=5))['data']
-                if not ping.get('ready'):raise RuntimeError('pipelines ping 返回未就绪')
-                owner_epoch=ping.get('owner_epoch');epoch=self._epoch_number(owner_epoch,'pipeline ping owner_epoch')
-                revision=ping.get('revision')
-                if not isinstance(revision,int) or isinstance(revision,bool) or revision<1:
-                    raise ValueError('pipeline ping revision 无效')
-                # 声明只由管线域推送更新：这里只比对并标记过期，不主动索要。
-                self.pipeline_stale=(self.pipeline_owner_epoch is None
-                                     or owner_epoch!=self.pipeline_owner_epoch
-                                     or revision!=self.pipeline_revision)
-                misses=0
-                self.service.pipeline_registry_stale=self.pipeline_stale
-            except asyncio.CancelledError:raise
-            except Exception as error:
-                misses+=1
-                if misses>=_UPSTREAM_FAILURE_LIMIT:
-                    self.pipeline_stale=True
-                    self.service.pipeline_registry_stale=True
-                    self.sdk.logger.warn('pipelines 连续探测失败，scheduler 声明缓存已过期: %s' % error,
-                                            layer='SCHEDULER',component='Registry')
-            await asyncio.sleep(_UPSTREAM_PROBE_INTERVAL_SEC)
-
     async def close(self):
         self.ready=False
         if not self._startup_complete.is_set():
@@ -304,9 +261,7 @@ class SchedulerDomain:
         if self.checkpoint_cleaner:
             self.checkpoint_cleaner.cancel()
             await asyncio.gather(self.checkpoint_cleaner,return_exceptions=True)
-        if self.pipeline_watch:
-            self.pipeline_watch.cancel()
-            await asyncio.gather(self.pipeline_watch,return_exceptions=True)
+
         if self.worker:
             self.worker.cancel()
             await asyncio.gather(self.worker,return_exceptions=True)

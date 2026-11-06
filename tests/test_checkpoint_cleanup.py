@@ -1,7 +1,7 @@
 import copy
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from domains.scheduler.impl.service import JobSchedulerService
 
@@ -25,7 +25,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         service._update = update
         service._notify = AsyncMock()
         service._publish = None
-        service.sdk = SimpleNamespace(request=AsyncMock(side_effect=cleanup))
+        service.sdk = SimpleNamespace(request=AsyncMock(side_effect=cleanup), logger=MagicMock())
         return service
 
     def result(self):

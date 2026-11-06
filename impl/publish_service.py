@@ -18,7 +18,6 @@ import re
 import time
 from pathlib import Path
 from typing import Any
-from atelier_sdk import logger
 from ..schema import ChannelTargets, _norm_target
 from ..records import SchedulerRecords
 from ..publish_state import validate_task, RetryLinkPending
@@ -134,7 +133,7 @@ class PublishService:
             ref = e['connection_id']
             platform, account_ref, account_key, name = await self._resolve_connection(ref,accounts)
             if platform in seen_platforms:
-                logger.warning('同任务命中同平台多个发布目标,跳过重复 job=%s platform=%s ref=%s', job['job_id'][:8], platform, ref, layer='SCHEDULER', component='Publish')
+                self.sdk.logger.warn(('同任务命中同平台多个发布目标,跳过重复 job=%s platform=%s ref=%s' % (job['job_id'][:8], platform, ref)), layer='SCHEDULER', component='Publish')
                 continue
             seen_platforms.add(platform)
             out.append({'platform': platform, 'account_ref': account_ref, 'account_key': account_key, 'name': name, 'visibility': e['visibility'], 'declaration': e['declaration']})

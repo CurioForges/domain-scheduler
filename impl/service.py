@@ -25,7 +25,6 @@ import uuid
 from weakref import WeakValueDictionary
 from urllib.parse import urlsplit
 from typing import Any, Optional
-from atelier_sdk import logger
 from ..schema import ChannelTargets, _norm_target
 from ..records import SchedulerRecords
 from ..publish_state import validate_task, merge_task, aggregate, TERMINAL_TASK_STATES, ADMISSION_REJECTIONS, RetryLinkPending
@@ -141,9 +140,9 @@ class JobSchedulerService:
                 snap = await self._publish.targets_snapshot({'job_id': job_id, 'pipeline_params': params, 'channel_id': channel_id})
                 publish_payload = {'targets': snap}
             except Exception as exc:
-                logger.info('发布目标暂未定格(建任务不阻塞,出闸时现读现解析)job=%s:%s', job_id[:8], exc, layer='SCHEDULER', component='Scheduler')
+                self.sdk.logger.info(('发布目标暂未定格(建任务不阻塞,出闸时现读现解析)job=%s:%s' % (job_id[:8], exc)), layer='SCHEDULER', component='Scheduler')
         await self.records.create_job({'job_id': job_id, 'video_url': vu, 'task_type': task_type, 'target_lang': target_lang.strip(), 'status': JobStatus.IDLE, 'priority': priority, 'pipeline_params': params or None, 'channel_id': channel_id, 'publish_payload': publish_payload, 'created_at': now, 'updated_at': now, **source_metadata})
-        logger.info('任务已建立 job=%s type=%s url=%s(idle,待启动)', job_id[:8], task_type, vu[:60], layer='SCHEDULER', component='Scheduler')
+        self.sdk.logger.info(('任务已建立 job=%s type=%s url=%s(idle,待启动)' % (job_id[:8], task_type, vu[:60])), layer='SCHEDULER', component='Scheduler')
         return {'job_id': job_id, 'status': JobStatus.IDLE, 'deduped': False}
 
     async def update_source_metadata(self, *, job_id, video_url, title=None, thumbnail=None,
@@ -218,7 +217,7 @@ class JobSchedulerService:
         for r in rows:
             await self._set_status(r['job_id'], JobStatus.FAILED, '服务重载恢复:检测到遗留 running 状态,已自动标记失败,请重新启动任务', r['task_type'])
         if rows:
-            logger.warning('检测到遗留 running 任务,已自动恢复为 failed count=%d', len(rows), layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.warn(('检测到遗留 running 任务,已自动恢复为 failed count=%d' % (len(rows))), layer='SCHEDULER', component='Scheduler')
 
     async def _reconcile_orphaned_queued_once(self, exclude_job_id: str | None=None) -> None:
         if self._queued_reconciled:
@@ -237,7 +236,7 @@ class JobSchedulerService:
             await self._queue.put(jid)
             requeued.append(jid)
         if requeued:
-            logger.warning('检测到重载遗留 queued 任务,已自动归队 count=%d', len(requeued), layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.warn(('检测到重载遗留 queued 任务,已自动归队 count=%d' % (len(requeued))), layer='SCHEDULER', component='Scheduler')
 
     def _publish_lock(self, job_id):
         lock=self._publish_locks.get(job_id)
@@ -366,8 +365,7 @@ class JobSchedulerService:
                     await self._refresh_publish_targets(row['job_id'],discover=missing,snapshot=discovery)
             except Exception as error:
                 complete=False
-                logger.warning('发布态对账未完成，保留原记录 job=%s err=%s',row['job_id'][:8],error,
-                               layer='SCHEDULER',component='Scheduler')
+                self.sdk.logger.warn(('发布态对账未完成，保留原记录 job=%s err=%s' % (row['job_id'][:8], error)), layer='SCHEDULER', component='Scheduler')
         self._pub_reconciled=complete
 
     async def run_worker(self) -> None:
@@ -375,7 +373,7 @@ class JobSchedulerService:
         await self._reconcile_stale_running_once()
         await self._reconcile_orphaned_queued_once()
         await self._reconcile_pending_publishes_once()
-        logger.info('scheduler worker 上岗(已注册管线:%s)', ','.join(sorted(self.pipeline_specs)) or '无', layer='SCHEDULER', component='Scheduler')
+        self.sdk.logger.info(('scheduler worker 上岗(已注册管线:%s)' % (','.join(sorted(self.pipeline_specs)) or '无')), layer='SCHEDULER', component='Scheduler')
         while True:
             job_id = await self._queue.get()
             while self.pipeline_registry_stale:
@@ -387,7 +385,7 @@ class JobSchedulerService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.error('worker 执行异常 job=%s err=%s', job_id[:8], exc, layer='SCHEDULER', component='Scheduler')
+                self.sdk.logger.error(('worker 执行异常 job=%s err=%s' % (job_id[:8], exc)), layer='SCHEDULER', component='Scheduler')
 
     async def on_job_finished(self, env: Any) -> None:
         """消费管线业务终态结果；幂等落库，成功后确认检查点清理并触发发布。"""
@@ -419,10 +417,10 @@ class JobSchedulerService:
             await self._cleanup_checkpoint(job_id)
         elif p['outcome'] == 'cancelled':
             await self._set_status(job_id, JobStatus.CANCELLED, None, task_type)
-            logger.info('任务已取消 job=%s', job_id[:8], layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.info(('任务已取消 job=%s' % (job_id[:8])), layer='SCHEDULER', component='Scheduler')
         else:
             await self._set_status(job_id, JobStatus.FAILED, (p['error'] or '')[:2000], task_type)
-            logger.error('任务失败 job=%s err=%s', job_id[:8], p['error'], layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.error(('任务失败 job=%s err=%s' % (job_id[:8], p['error'])), layer='SCHEDULER', component='Scheduler')
 
     async def on_job_progress(self, env: Any) -> None:
         """执行进度回流(pipelines→scheduler):落 jobs.progress 并通知界面。"""
@@ -443,8 +441,7 @@ class JobSchedulerService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning('任务成功状态已保存，检查点清理待重试 job=%s err=%s',
-                           job_id[:8], exc, layer='SCHEDULER', component='CheckpointCleanup')
+            self.sdk.logger.warn(('任务成功状态已保存，检查点清理待重试 job=%s err=%s' % (job_id[:8], exc)), layer='SCHEDULER', component='CheckpointCleanup')
             return False
 
     async def checkpoint_cleanup_loop(self):
@@ -456,8 +453,7 @@ class JobSchedulerService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning('检查点清理对账失败，保留待清理状态 err=%s', exc,
-                               layer='SCHEDULER', component='CheckpointCleanup')
+                self.sdk.logger.warn(('检查点清理对账失败，保留待清理状态 err=%s' % (exc)), layer='SCHEDULER', component='CheckpointCleanup')
             await asyncio.sleep(30)
 
     async def _publish_state_telemetry(self, job_id: str, state: str, platform: str, detail: str) -> None:
@@ -568,18 +564,18 @@ class JobSchedulerService:
         """取消命令:任务不存在只告警不进死信(取消一个不存在的东西无需重试)。"""
         try:
             r = await self.cancel_job(env['job_id'])
-            logger.info('取消命令受理 job=%s → %s', env['job_id'][:8], r, layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.info(('取消命令受理 job=%s → %s' % (env['job_id'][:8], r)), layer='SCHEDULER', component='Scheduler')
         except ValueError as exc:
-            logger.warning('取消命令忽略:%s', exc, layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.warn(('取消命令忽略:%s' % (exc)), layer='SCHEDULER', component='Scheduler')
 
     async def on_job_delete(self, env: Any) -> None:
         """删除命令:running 拒绝(须先取消);其余从库移除。不存在只告警不进死信。"""
         job_id = env['job_id']
         try:
             r = await self.delete_job(job_id)
-            logger.info('删除命令受理 job=%s → %s', job_id[:8], r, layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.info(('删除命令受理 job=%s → %s' % (job_id[:8], r)), layer='SCHEDULER', component='Scheduler')
         except ValueError as exc:
-            logger.warning('删除命令忽略:%s', exc, layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.warn(('删除命令忽略:%s' % (exc)), layer='SCHEDULER', component='Scheduler')
 
     async def on_schedule_due(self, env: Any) -> None:
         p = env
@@ -650,7 +646,7 @@ class JobSchedulerService:
         if not targets:
             for r in rows:
                 await self.records.delete_target(r['id'])
-            logger.info('频道发布目标解绑 channel_id=%s', p['channel_id'], layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.info(('频道发布目标解绑 channel_id=%s' % (p['channel_id'])), layer='SCHEDULER', component='Scheduler')
             return
         rec = ChannelTargets(channel_id=p['channel_id'], targets=targets)
         if rows:
@@ -659,7 +655,7 @@ class JobSchedulerService:
                 await self.records.delete_target(r['id'])
         else:
             await self.records.save_target(None, rec)
-        logger.info('频道发布目标绑定 channel_id=%s targets=%d', p['channel_id'], len(targets), layer='SCHEDULER', component='Scheduler')
+        self.sdk.logger.info(('频道发布目标绑定 channel_id=%s targets=%d' % (p['channel_id'], len(targets))), layer='SCHEDULER', component='Scheduler')
 
     async def on_publish_finished(self, env: Any) -> None:
         """核对公开 TaskView 身份后投影终态；迟到旧任务不能覆盖新任务。"""
@@ -678,8 +674,7 @@ class JobSchedulerService:
                 return
             chain=await self._callback_publish_chain(entry,task_id,job_id,platform)
             if chain is None:
-                logger.warning('忽略无后继关系的旧发布任务回流 job=%s task=%s',job_id[:8],task_id,
-                               layer='SCHEDULER',component='Scheduler')
+                self.sdk.logger.warn(('忽略无后继关系的旧发布任务回流 job=%s task=%s' % (job_id[:8], task_id)), layer='SCHEDULER', component='Scheduler')
                 return
             finished=next(task for task in chain if task['task_id']==task_id)
             if finished['status'] not in TERMINAL_TASK_STATES:raise ValueError('发布任务尚未持久化终态')
@@ -696,10 +691,10 @@ class JobSchedulerService:
         created = await self.create_job(**kw)
         if created.get('deduped'):
             if created['status'] in (JobStatus.IDLE, JobStatus.FAILED, JobStatus.CANCELLED):
-                logger.info('命令去重:重启既有任务 job=%s(原状态 %s)', created['job_id'][:8], created['status'], layer='SCHEDULER', component='Scheduler')
+                self.sdk.logger.info(('命令去重:重启既有任务 job=%s(原状态 %s)' % (created['job_id'][:8], created['status'])), layer='SCHEDULER', component='Scheduler')
                 await self.start_job(created['job_id'])
             else:
-                logger.info('命令去重:video_url 已有任务 job=%s status=%s,跳过', created['job_id'][:8], created['status'], layer='SCHEDULER', component='Scheduler')
+                self.sdk.logger.info(('命令去重:video_url 已有任务 job=%s status=%s,跳过' % (created['job_id'][:8], created['status'])), layer='SCHEDULER', component='Scheduler')
             return
         await self.start_job(created['job_id'])
 
@@ -732,19 +727,19 @@ class JobSchedulerService:
         daemon_target = {'scheduler/job/deleted':'daemons.job_deleted',
                          'scheduler/job/status_changed':'daemons.job_status'}.get(topic)
         if daemon_target:
-            registered = await self.sdk.query_handlers_async(target=daemon_target)
+            registered = await self.sdk.query_handlers(target=daemon_target)
             if registered['handlers']:
                 try:
                     await self.sdk.request(daemon_target, 'Durable', data=data)
                 except Exception as exc:
-                    logger.error('任务状态已保存，监控台账回填失败: %s', exc, layer='SCHEDULER', component='Scheduler')
+                    self.sdk.logger.error(('任务状态已保存，监控台账回填失败: %s' % (exc)), layer='SCHEDULER', component='Scheduler')
         if topic == 'scheduler/job/cancel_signal':
             await self.sdk.request('pipelines.cancel', 'Durable', data=data)
             return
         try:
             await self.sdk.request('web.event', 'Ephemeral', data={'type': 'job.changed', 'topic': topic, **data}, timeout=3)
         except Exception as exc:
-            logger.warning('状态已落库，Web 通知失败: %s', exc, layer='SCHEDULER', component='Scheduler')
+            self.sdk.logger.warn(('状态已落库，Web 通知失败: %s' % (exc)), layer='SCHEDULER', component='Scheduler')
 
     async def _cancel_and_drain(self, job_id, message_id):
         await self.sdk.request('pipelines.cancel','Durable',data={'job_id':job_id})
@@ -793,8 +788,7 @@ class JobSchedulerService:
         except Exception as exc:
             current = await self.get_job(job_id)
             if current and current['status'] == JobStatus.SUCCEEDED:
-                logger.error('成功终态已落库，后续处理失败 job=%s err=%s', job_id[:8], exc,
-                             layer='SCHEDULER', component='Scheduler')
+                self.sdk.logger.error(('成功终态已落库，后续处理失败 job=%s err=%s' % (job_id[:8], exc)), layer='SCHEDULER', component='Scheduler')
             else:
                 await self._set_status(job_id, JobStatus.FAILED, f'任务执行或进程中断: {exc}', row['task_type'])
         finally:

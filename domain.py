@@ -27,9 +27,6 @@ class SchedulerDomain:
         self.service=JobSchedulerService(self.sdk,{},PublishService(self.sdk))
         self.worker=None
         self.checkpoint_cleaner=None
-        from atelier_sdk import logger
-        logger.detach_console()
-        self.sdk.attach_stdlib_logging()
         for name in ('ping','pipeline_registry_update','list','get','submit','retry','cancel','progress','create','start','delete',
                      'stats','trends','breakdown','publish_stats','source_metadata_update'):
             self.sdk.handler(name)(getattr(self,'list_jobs' if name=='list' else name))
@@ -61,7 +58,7 @@ class SchedulerDomain:
         if not isinstance(task_type,str) or not task_type or '.' in task_type:
             return False
         target=f'pipelines.{task_type}'
-        result=await self.sdk.query_handlers_async(target=target,timeout=5)
+        result=await self.sdk.query_handlers(target=target)
         return target in result.get('routes',[]) or any(
             item.get('target')==target for item in result.get('handlers',[]) if isinstance(item,dict))
 
@@ -82,7 +79,7 @@ class SchedulerDomain:
         return int(value)
 
     async def _runtime_epoch(self):
-        info=await self.sdk.runtime.get_domain('scheduler',timeout=5)
+        info=(await self.sdk.query_runtime(domain='scheduler')).get('domain')
         if not info or info.get('status')!='Active':raise RuntimeError('Kernel Runtime 未确认 scheduler 域 Active')
         return str(self._epoch_number(str(info.get('instance_id')),'instance_id'))
 
@@ -119,7 +116,7 @@ class SchedulerDomain:
         if audit is not None:
             run=audit
         else:
-            data=await self.sdk.storage_query_async(domain='pipelines',category='pipelines_execution_runs',
+            data=await self.sdk.storage_query(domain='pipelines',category='pipelines_execution_runs',
                 filter={'job_id':job['job_id'],'attempt':params.get('attempt',1)},limit=10000)
             if len(data['items'])>=10000:raise RuntimeError('任务执行审计查询窗口已满')
             runs=[item['data'] for item in data['items']]
@@ -140,7 +137,7 @@ class SchedulerDomain:
         if not self.ready:raise RuntimeError('scheduler 启动中')
         rows=await self.service.records.jobs(order_by='created_at DESC')
         if not rows:return {'jobs':[],'concurrency':1}
-        current=await self.sdk.storage_query_async(domain='pipelines',category='pipelines_execution_runs',limit=10000)
+        current=await self.sdk.storage_query(domain='pipelines',category='pipelines_execution_runs',limit=10000)
         if len(current['items'])>=10000:
             raise RuntimeError('任务执行审计查询窗口已满')
         audits={}
@@ -267,6 +264,19 @@ class SchedulerDomain:
         misses=0
         while True:
             try:
+                try:
+                    owner=(await self.sdk.query_runtime(domain='pipelines')).get('domain')
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    owner=None
+                if not owner or owner.get('status')!='Active':
+                    # Pipelines is not running: skip the business probe so each cycle does not
+                    # produce a target_invalid; cached declarations are simply treated as stale.
+                    self.pipeline_stale=True
+                    misses=0
+                    await asyncio.sleep(_UPSTREAM_PROBE_INTERVAL_SEC)
+                    continue
                 ping=(await self.sdk.request('pipelines.ping','Ephemeral',timeout=5))['data']
                 if not ping.get('ready'):raise RuntimeError('pipelines ping 返回未就绪')
                 owner_epoch=ping.get('owner_epoch');epoch=self._epoch_number(owner_epoch,'pipeline ping owner_epoch')
@@ -286,7 +296,7 @@ class SchedulerDomain:
                 if misses>=_UPSTREAM_FAILURE_LIMIT:
                     self.pipeline_stale=True
                     self.service.pipeline_registry_stale=True
-                    self.sdk.logger.warning('pipelines 连续探测失败，scheduler 声明缓存已过期: %s',error,
+                    self.sdk.logger.warn('pipelines 连续探测失败，scheduler 声明缓存已过期: %s',error,
                                             layer='SCHEDULER',component='Registry')
             await asyncio.sleep(_UPSTREAM_PROBE_INTERVAL_SEC)
 

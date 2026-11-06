@@ -296,7 +296,7 @@ class SchedulerDomain:
                 if misses>=_UPSTREAM_FAILURE_LIMIT:
                     self.pipeline_stale=True
                     self.service.pipeline_registry_stale=True
-                    self.sdk.logger.warn('pipelines 连续探测失败，scheduler 声明缓存已过期: %s',error,
+                    self.sdk.logger.warn('pipelines 连续探测失败，scheduler 声明缓存已过期: %s' % error,
                                             layer='SCHEDULER',component='Registry')
             await asyncio.sleep(_UPSTREAM_PROBE_INTERVAL_SEC)
 

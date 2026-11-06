@@ -65,12 +65,9 @@ class SchedulerDomain:
     async def _ensure_pipeline(self,task_type):
         if not await self._has_pipeline_handler(task_type):
             raise ValueError(f'管线处理器不可用: {task_type}')
-        if (self.pipeline_stale or self.service.pipeline_registry_stale
-                or task_type not in self.service.pipeline_specs):
-            await self.sdk.request('pipelines.consumer_ready','Durable',
-                                   data={'consumer_epoch':self.consumer_epoch},timeout=10)
+        # 声明由管线域推送；这里只检查本地是否已拿到，不再主动索要。
         if task_type not in self.service.pipeline_specs:
-            raise ValueError(f'管线处理器缺少有效声明: {task_type}')
+            raise ValueError(f'管线处理器缺少有效声明(等待管线域推送): {task_type}')
 
     @staticmethod
     def _epoch_number(value,field):
@@ -283,12 +280,11 @@ class SchedulerDomain:
                 revision=ping.get('revision')
                 if not isinstance(revision,int) or isinstance(revision,bool) or revision<1:
                     raise ValueError('pipeline ping revision 无效')
-                if (misses>=_UPSTREAM_FAILURE_LIMIT or owner_epoch!=self.pipeline_owner_epoch
-                        or revision!=self.pipeline_revision):
-                    await self.sdk.request('pipelines.consumer_ready','Durable',
-                                           data={'consumer_epoch':self.consumer_epoch},timeout=10)
+                # 声明只由管线域推送更新：这里只比对并标记过期，不主动索要。
+                self.pipeline_stale=(self.pipeline_owner_epoch is None
+                                     or owner_epoch!=self.pipeline_owner_epoch
+                                     or revision!=self.pipeline_revision)
                 misses=0
-                self.pipeline_stale=self.pipeline_owner_epoch is None
                 self.service.pipeline_registry_stale=self.pipeline_stale
             except asyncio.CancelledError:raise
             except Exception as error:

@@ -16,12 +16,19 @@ from __future__ import annotations
 import json
 import re
 import time
+import os
 from pathlib import Path
 from typing import Any
 from ..schema import ChannelTargets, _norm_target
 from ..records import SchedulerRecords
 from ..publish_state import validate_task, RetryLinkPending
-_JOBS_DIR = Path('data/jobs')
+_PROJECT_ROOT_ENV = 'ATELIER_PROJECT_ROOT'
+
+
+def _jobs_dir() -> Path:
+    root = Path(os.environ.get(_PROJECT_ROOT_ENV) or 'data').resolve()
+    return root / 'pipelines' / 'jobs'
+
 _TARGETS_TABLE = 'scheduler_channel_targets'
 _YTID_PATTERNS = ('(?:youtube\\.com/watch\\?v=)([A-Za-z0-9_-]{6,})', '(?:youtu\\.be/)([A-Za-z0-9_-]{6,})', '(?:youtube\\.com/shorts/)([A-Za-z0-9_-]{6,})')
 
@@ -191,15 +198,37 @@ class PublishService:
             packet['declaration'] = declaration
         return packet
 
+    async def _object_path(self, object_id: str, field: str) -> str:
+        """按 C4 对象 id 解析物理路径；对象不可用即发布失败，不回落猜测路径。"""
+        if not object_id:
+            raise PublishFailedError(f'C4 对象缺失: {field}')
+        data = await self.sdk.get_object(object_id)
+        path = str((data or {}).get('physical_path') or '')
+        if not path or not Path(path).is_file():
+            raise PublishFailedError(f'C4 对象不可用: {field} {object_id}')
+        return path
+
+    async def _summary_outputs(self, job: dict[str, Any]) -> dict[str, Any]:
+        """优先读 C4 summary 对象，迁移期回落到域根工作目录里的 summary 文件。"""
+        output = job.get('output') or {}
+        ref = (output.get('summary') or {})
+        if ref.get('object_id'):
+            path = await self._object_path(ref['object_id'], 'summary')
+            return json.loads(Path(path).read_text(encoding='utf-8')).get('outputs') or {}
+        job_id = str(job['job_id'])
+        summary_path = _jobs_dir() / job_id / 'pipeline_summary.json'
+        if not summary_path.is_file():
+            raise PublishFailedError(f'pipeline_summary.json 不存在: {summary_path}')
+        return json.loads(summary_path.read_text(encoding='utf-8')).get('outputs') or {}
+
     async def prepare_publications(self, job: dict[str, Any]) -> list[dict]:
         """完整内容包保持原样；返回逐平台派发计划，不在此裁剪平台不消费的字段。"""
         if not (job.get('pipeline_params') or {}).get('publish_to_platform'):
             return []
-        job_id=str(job['job_id'])
-        summary_path=_JOBS_DIR/job_id/'pipeline_summary.json'
-        if not summary_path.is_file():
-            raise PublishFailedError(f'pipeline_summary.json 不存在: {summary_path}')
-        outputs=json.loads(summary_path.read_text(encoding='utf-8')).get('outputs') or {}
+        outputs = await self._summary_outputs(job)
+        for field, ref in ((job.get('output') or {}).get('objects') or {}).items():
+            if isinstance(ref, dict) and ref.get('object_id'):
+                outputs[field] = await self._object_path(ref['object_id'], field)
         video=str(outputs.get('final_video') or '')
         if not video or not Path(video).is_file():
             raise PublishFailedError(f"未找到可发布视频: {video or '(空)'}")

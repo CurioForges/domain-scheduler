@@ -198,22 +198,23 @@ class PublishService:
             packet['declaration'] = declaration
         return packet
 
-    async def _object_path(self, object_id: str, field: str) -> str:
-        """按 C4 对象 id 解析物理路径；对象不可用即发布失败，不回落猜测路径。"""
-        if not object_id:
+    async def _object_path(self, ref: dict[str, Any], field: str) -> str:
+        """按逻辑路径解析 C4 文件对象；不可用即发布失败，不回落猜测路径。"""
+        virtual_path = str((ref or {}).get('virtual_path') or '')
+        if not virtual_path:
             raise PublishFailedError(f'C4 对象缺失: {field}')
-        data = await self.sdk.get_object(object_id)
+        data = await self.sdk.get_object(virtual_path, (ref or {}).get('owner'))
         path = str((data or {}).get('physical_path') or '')
         if not path or not Path(path).is_file():
-            raise PublishFailedError(f'C4 对象不可用: {field} {object_id}')
+            raise PublishFailedError(f'C4 对象不可用: {field} {virtual_path}')
         return path
 
     async def _summary_outputs(self, job: dict[str, Any]) -> dict[str, Any]:
         """优先读 C4 summary 对象，迁移期回落到域根工作目录里的 summary 文件。"""
         output = job.get('output') or {}
         ref = (output.get('summary') or {})
-        if ref.get('object_id'):
-            path = await self._object_path(ref['object_id'], 'summary')
+        if ref.get('virtual_path'):
+            path = await self._object_path(ref, 'summary')
             return json.loads(Path(path).read_text(encoding='utf-8')).get('outputs') or {}
         job_id = str(job['job_id'])
         summary_path = _jobs_dir() / job_id / 'pipeline_summary.json'
@@ -227,8 +228,8 @@ class PublishService:
             return []
         outputs = await self._summary_outputs(job)
         for field, ref in ((job.get('output') or {}).get('objects') or {}).items():
-            if isinstance(ref, dict) and ref.get('object_id'):
-                outputs[field] = await self._object_path(ref['object_id'], field)
+            if isinstance(ref, dict) and ref.get('virtual_path'):
+                outputs[field] = await self._object_path(ref, field)
         video=str(outputs.get('final_video') or '')
         if not video or not Path(video).is_file():
             raise PublishFailedError(f"未找到可发布视频: {video or '(空)'}")

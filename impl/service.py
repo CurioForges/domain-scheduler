@@ -185,7 +185,7 @@ class JobSchedulerService:
         row = await self.get_job(job_id)
         if row is None:
             raise ValueError(f'任务不存在: {job_id}')
-        if row['status'] == JobStatus.QUEUED:
+        if row['status'] in (JobStatus.IDLE, JobStatus.QUEUED):
             async with self._lock:
                 self._pending.discard(job_id)
             await self._set_status(job_id, JobStatus.CANCELLED, None, row['task_type'])

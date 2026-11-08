@@ -88,22 +88,14 @@ class SchedulerDomain:
         pipelines=data.get('pipelines')
         if not isinstance(pipelines,list) or not all(isinstance(item,dict) and isinstance(item.get('id'),str) for item in pipelines):
             raise ValueError('pipelines 必须是含 id 的完整声明数组')
-        current_epoch=self._epoch_number(self.pipeline_owner_epoch,'cached owner_epoch') if self.pipeline_owner_epoch else 0
-        if epoch<current_epoch or (epoch==current_epoch and revision<self.pipeline_revision):
-            return {'accepted':False,'stale':True}
+        # 管线域是唯一真源；消费者只做协议形状校验，不按 owner_epoch/revision 代际仲裁。
         incoming=copy.deepcopy(pipelines)
-        if epoch==current_epoch and revision==self.pipeline_revision:
-            if incoming!=list(self.service.pipeline_specs.values()):
-                raise ValueError('同一 owner_epoch/revision 不得对应不同管线声明')
-            self.pipeline_stale=False
-            self.service.pipeline_registry_stale=False
-            return {'accepted':True,'unchanged':True}
         self.pipeline_owner_epoch=owner_epoch
         self.pipeline_revision=revision
         self.service.pipeline_specs={item['id']:item for item in incoming}
         self.service.pipeline_registry_stale=False
         self.pipeline_stale=False
-        return {'accepted':True,'unchanged':False,'pipeline_count':len(incoming)}
+        return {'accepted':True,'pipeline_count':len(incoming)}
 
     async def normalize(self,row,*,audit=None):
         job=self.service._decode(row);params=job.get('pipeline_params') or {}

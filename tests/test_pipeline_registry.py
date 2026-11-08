@@ -13,20 +13,20 @@ class SchedulerRegistryTests(unittest.IsolatedAsyncioTestCase):
         domain.service = SimpleNamespace(pipeline_specs={}, pipeline_registry_stale=True)
         return domain
 
-    async def test_snapshot_replaces_cache_and_rejects_stale_owner_version(self):
+    async def test_snapshot_replaces_cache_without_generation_arbitration(self):
         domain = self.make_domain()
         snapshot = {'owner_epoch': '7', 'revision': 2,
                     'pipelines': [{'id': 'video_translate', 'dedup_by_video_url': True}]}
 
         accepted = await domain.pipeline_registry_update(SimpleNamespace(source_domain='pipelines', data=snapshot))
-        stale = await domain.pipeline_registry_update(SimpleNamespace(source_domain='pipelines', data={
+        replaced = await domain.pipeline_registry_update(SimpleNamespace(source_domain='pipelines', data={
             'owner_epoch': '6', 'revision': 99, 'pipelines': []}))
 
         self.assertEqual(accepted['pipeline_count'], 1)
-        self.assertTrue(stale['stale'])
+        self.assertEqual(replaced['pipeline_count'], 0)
         self.assertFalse(domain.pipeline_stale)
         self.assertFalse(domain.service.pipeline_registry_stale)
-        self.assertIn('video_translate', domain.service.pipeline_specs)
+        self.assertEqual(domain.service.pipeline_specs, {})
 
 
 if __name__ == '__main__':

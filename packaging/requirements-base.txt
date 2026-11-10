@@ -1,0 +1,44 @@
+# Project base environment: complete 40-package closure; Linux / CPython 3.11.
+# Direct dependencies (9): atelier-sdk, pydantic, numpy, yt-dlp, pillow, librosa, ruptures, scipy, soundfile
+# Publishers excluded; model dependencies belong to the engine profile files.
+annotated-types==0.8.0
+audioread==3.1.0
+certifi==2026.7.22
+cffi==2.1.1
+charset-normalizer==3.5.2
+click==8.5.0
+cloudpickle==3.1.2
+decorator==5.3.1
+h11==0.16.0
+idna==3.20
+joblib==1.6.0
+lazy-loader==0.6
+librosa==0.11.0
+llvmlite==0.50.0
+msgpack==1.2.3
+narwhals==2.27.1
+numba==0.68.0
+numpy==2.4.6
+packaging==26.3
+pillow==13.0.0
+platformdirs==4.13.5
+pooch==1.9.0
+pycparser==3.11
+pydantic==2.13.3
+pydantic-core==2.46.3
+python-dotenv==1.2.2
+requests==2.34.2
+ruptures==1.1.10
+scikit-learn==1.9.1
+scipy==1.17.1
+soundfile==0.14.0
+soxr==1.1.0
+threadpoolctl==3.7.0
+typing-extensions==4.16.0
+typing-inspection==0.4.4
+urllib3==2.8.0
+uvicorn==0.46.0
+websockets==11.0.3
+yt-dlp==2026.8.19
+./sdk/atelier_sdk-0.3.3-py3-none-any.whl
+

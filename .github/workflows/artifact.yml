@@ -1,0 +1,131 @@
+﻿name: Build scheduler artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Domain source SHA to build; empty means this workflow revision
+        required: false
+        default: ""
+      kernel_version:
+        description: Atelier Kernel version
+        required: true
+        default: "0.5.2"
+      sdk_version:
+        description: Atelier SDK version
+        required: true
+        default: "0.5.2"
+      artifact_release:
+        description: Release tag that holds immutable domain artifacts
+        required: true
+        default: "domain-artifacts"
+      force:
+        description: Rebuild even when the asset already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_VERSION: ${{ inputs.kernel_version }}
+      SDK_VERSION: ${{ inputs.sdk_version }}
+      ARTIFACT_RELEASE: ${{ inputs.artifact_release }}
+      FORCE: ${{ inputs.force }}
+      SOURCE_SHA: ${{ inputs.source_sha != '' && inputs.source_sha || github.sha }}
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha != '' && inputs.source_sha || github.sha }}
+          path: repo
+          fetch-depth: 1
+
+      - name: Check existing artifact
+        id: existing
+        shell: pwsh
+        run: |
+          $asset = "AtelierScheduler-k$env:KERNEL_VERSION-s$env:SDK_VERSION-$env:SOURCE_SHA.zip"
+          "asset=$asset" >> $env:GITHUB_OUTPUT
+          $names = @()
+          gh release view $env:ARTIFACT_RELEASE --json assets --jq '.assets[].name' 2>$null | ForEach-Object { $names += $_ }
+          if (($env:FORCE -ne 'true') -and ($names -contains $asset)) {
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Download Python SDK
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.ATELIER_RELEASE_TOKEN || github.token }}
+        run: |
+          New-Item -ItemType Directory -Force repo/sdk | Out-Null
+          gh release download "v$env:SDK_VERSION" --repo NomadAnget/Atelier-Kernel --pattern "atelier_sdk-$env:SDK_VERSION-py3-none-any.whl" --dir repo/sdk --clobber
+          if (-not (Test-Path "repo/sdk/atelier_sdk-$env:SDK_VERSION-py3-none-any.whl")) { throw "SDK wheel missing" }
+
+      - uses: actions/setup-python@v5
+        if: steps.existing.outputs.skip != 'true'
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+
+      - name: Create build environment
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          python -m venv repo/.venv
+          repo\.venv\Scripts\python.exe -m pip install --upgrade pip
+          repo\.venv\Scripts\python.exe -m pip install (Get-ChildItem repo\sdk\atelier_sdk-*.whl).FullName
+          repo\.venv\Scripts\python.exe -m pip install -r repo\packaging\requirements-windows.txt
+          repo\.venv\Scripts\python.exe -m pip install nuitka ordered-set zstandard cython setuptools uv
+
+      - name: Build scheduler host
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\repo\packaging\build.ps1 -Domain scheduler -OutDir stage -RepoRoot (Resolve-Path .\repo).Path
+
+      - name: Create artifact metadata
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $payload = "stage/payload"
+          New-Item -ItemType Directory -Force $payload | Out-Null
+          Copy-Item stage/atelier-scheduler $payload -Recurse -Force
+          $meta = [ordered]@{
+            schema = 1
+            domain = 'scheduler'
+            source_sha = $env:SOURCE_SHA
+            kernel_version = $env:KERNEL_VERSION
+            sdk_version = $env:SDK_VERSION
+            python_version = $env:PYTHON_VERSION
+            platform = 'win-x64'
+            payload = 'payload'
+            built_at = (Get-Date).ToUniversalTime().ToString('o')
+          }
+          $meta | ConvertTo-Json -Depth 5 | Set-Content stage/artifact.json -Encoding UTF8
+          $asset = "${{ steps.existing.outputs.asset }}"
+          Compress-Archive -Path stage/artifact.json, $payload -DestinationPath $asset -Force
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hash | Set-Content "$asset.sha256" -Encoding ASCII
+
+      - name: Publish artifact
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $asset = "${{ steps.existing.outputs.asset }}"
+          gh release view $env:ARTIFACT_RELEASE 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:ARTIFACT_RELEASE --title "Atelier domain artifacts" --notes "Immutable per-domain build artifacts keyed by source SHA, kernel and SDK." --prerelease
+          }
+          gh release upload $env:ARTIFACT_RELEASE $asset "$asset.sha256" --clobber
+
+
+

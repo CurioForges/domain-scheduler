@@ -1,4 +1,4 @@
-# Project base environment: complete 40-package closure; Linux / CPython 3.11.
+﻿# Project base environment: complete 40-package closure; Linux / CPython 3.11.
 # Direct dependencies (9): atelier-sdk, pydantic, numpy, yt-dlp, pillow, librosa, ruptures, scipy, soundfile
 # Publishers excluded; model dependencies belong to the engine profile files.
 annotated-types==0.8.0
@@ -40,5 +40,4 @@ urllib3==2.8.0
 uvicorn==0.46.0
 websockets==11.0.3
 yt-dlp==2026.8.19
-./sdk/atelier_sdk-0.3.3-py3-none-any.whl
 

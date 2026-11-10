@@ -32,6 +32,7 @@ jobs:
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       KERNEL_VERSION: ${{ inputs.kernel_version }}
       SDK_VERSION: ${{ inputs.sdk_version }}
       ARTIFACT_RELEASE: ${{ inputs.artifact_release }}
@@ -127,6 +128,7 @@ jobs:
             gh release create $env:ARTIFACT_RELEASE --title "Atelier domain artifacts" --notes "Immutable per-domain build artifacts keyed by source SHA, kernel and SDK." --prerelease
           }
           gh release upload $env:ARTIFACT_RELEASE $asset "$asset.sha256" --clobber
+
 
 
 

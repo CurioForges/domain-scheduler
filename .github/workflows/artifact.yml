@@ -59,6 +59,7 @@ jobs:
           } else {
             "skip=false" >> $env:GITHUB_OUTPUT
           }
+          exit 0
 
       - name: Download Python SDK
         if: steps.existing.outputs.skip != 'true'
@@ -126,6 +127,7 @@ jobs:
             gh release create $env:ARTIFACT_RELEASE --title "Atelier domain artifacts" --notes "Immutable per-domain build artifacts keyed by source SHA, kernel and SDK." --prerelease
           }
           gh release upload $env:ARTIFACT_RELEASE $asset "$asset.sha256" --clobber
+
 
 
 

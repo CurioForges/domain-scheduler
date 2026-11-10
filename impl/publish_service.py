@@ -22,12 +22,13 @@ from typing import Any
 from ..schema import ChannelTargets, _norm_target
 from ..records import SchedulerRecords
 from ..publish_state import validate_task, RetryLinkPending
-_PROJECT_ROOT_ENV = 'ATELIER_PROJECT_ROOT'
+def _runtime_root() -> Path:
+    raw = os.environ.get('ATELIER_ROOT', '').strip()
+    return Path(raw).expanduser().resolve() if raw else Path.cwd()
 
 
 def _jobs_dir() -> Path:
-    root = Path(os.environ.get(_PROJECT_ROOT_ENV) or 'data').resolve()
-    return root / 'pipelines' / 'jobs'
+    return _runtime_root() / 'data' / 'pipelines' / 'jobs'
 
 _TARGETS_TABLE = 'scheduler_channel_targets'
 _YTID_PATTERNS = ('(?:youtube\\.com/watch\\?v=)([A-Za-z0-9_-]{6,})', '(?:youtu\\.be/)([A-Za-z0-9_-]{6,})', '(?:youtube\\.com/shorts/)([A-Za-z0-9_-]{6,})')

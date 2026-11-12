@@ -211,13 +211,25 @@ class PublishService:
         return path
 
     async def _summary_outputs(self, job: dict[str, Any]) -> dict[str, Any]:
-        """优先读 C4 summary 对象，迁移期回落到域根工作目录里的 summary 文件。"""
+        """摘要直接存在内核数据库(pipelines_job_summaries)；老任务回落对象/文件。"""
+        job_id = str(job['job_id'])
+        try:
+            result = await self.sdk.storage_query(
+                domain='pipelines', category='pipelines_job_summaries',
+                filter={'job_id': job_id}, limit=1)
+            query = result.get('data') if isinstance(result, dict) and 'data' in result else result
+            rows = (query or {}).get('items') or []
+            if rows:
+                outputs = (rows[0].get('data') or {}).get('outputs')
+                if isinstance(outputs, dict):
+                    return outputs
+        except Exception:  # noqa: BLE001 - 查库失败继续走旧回落
+            pass
         output = job.get('output') or {}
         ref = (output.get('summary') or {})
         if ref.get('virtual_path'):
             path = await self._object_path(ref, 'summary')
             return json.loads(Path(path).read_text(encoding='utf-8')).get('outputs') or {}
-        job_id = str(job['job_id'])
         summary_path = _jobs_dir() / job_id / 'pipeline_summary.json'
         if not summary_path.is_file():
             raise PublishFailedError(f'pipeline_summary.json 不存在: {summary_path}')

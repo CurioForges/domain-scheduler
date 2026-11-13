@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: [self-hosted, atelier-win]
+    runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}

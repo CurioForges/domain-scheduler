@@ -3,6 +3,11 @@ name: Build scheduler artifact
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - '.gitea/**'
+      - '.atelier/**'
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
     inputs:
       source_sha:
@@ -28,6 +33,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:

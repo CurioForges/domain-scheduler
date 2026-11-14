@@ -111,6 +111,41 @@ $spec = switch ($Domain) {
 
 $entry = Join-Path $build "entry_$Domain.py"
 [System.IO.File]::WriteAllText($entry, $spec.Entry, (New-Object System.Text.UTF8Encoding($false)))
+$script:NoFollowMore = @(
+    '--nofollow-import-to=yt_dlp',
+    '--nofollow-import-to=sklearn',
+    '--nofollow-import-to=ruptures',
+    '--nofollow-import-to=pooch',
+    '--nofollow-import-to=joblib',
+    '--nofollow-import-to=threadpoolctl',
+    '--nofollow-import-to=lazy_loader',
+    '--nofollow-import-to=soundfile',
+    '--nofollow-import-to=soxr',
+    '--nofollow-import-to=audioread',
+    '--nofollow-import-to=requests',
+    '--nofollow-import-to=urllib3',
+    '--nofollow-import-to=certifi',
+    '--nofollow-import-to=charset_normalizer',
+    '--nofollow-import-to=idna',
+    '--nofollow-import-to=pydantic',
+    '--nofollow-import-to=pydantic_core',
+    '--nofollow-import-to=uvicorn',
+    '--nofollow-import-to=websockets',
+    '--nofollow-import-to=h11',
+    '--nofollow-import-to=msgpack',
+    '--nofollow-import-to=narwhals',
+    '--nofollow-import-to=cloudpickle',
+    '--nofollow-import-to=decorator',
+    '--nofollow-import-to=cffi',
+    '--nofollow-import-to=pycparser',
+    '--nofollow-import-to=platformdirs',
+    '--nofollow-import-to=python_dotenv',
+    '--nofollow-import-to=typing_extensions',
+    '--nofollow-import-to=typing_inspection',
+    '--nofollow-import-to=annotated_types',
+    '--nofollow-import-to=click',
+)
+
 $nuitkaArgs = @(
     '-m', 'nuitka',
     '--standalone',
@@ -120,7 +155,7 @@ $nuitkaArgs = @(
     "--output-filename=$($spec.Filename)",
     '--windows-console-mode=force',
     '--remove-output'
-) + $spec.Include + @($entry)
+) + $spec.Include + $script:NoFollowMore + @($entry)
 
 Push-Location $srcRoot
 try {

@@ -105,7 +105,7 @@ jobs:
           git -C repo config user.name 'Atelier Release'
           git -C repo config user.email 'release@atelier.local'
           git -C repo add .atelier/versions.json
-          git -C repo commit -q -m "chore(version): kernel $env:KERNEL_VERSION / sdk $env:SDK_VERSION"
+          git -C repo commit -q -m "chore(version): kernel $env:KERNEL_VERSION / sdk $env:SDK_VERSION [skip ci]"
           $branch = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { 'master' }
           git -C repo push origin "HEAD:refs/heads/$branch" 2>$null
           if ($LASTEXITCODE -ne 0) { "WARN: 版本提交未能推送（detached HEAD 或非快进），构建继续" } else { "pinned kernel $env:KERNEL_VERSION" }

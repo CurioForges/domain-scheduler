@@ -87,7 +87,7 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         shell: pwsh
         run: |
-          python -m venv repo/.venv
+          & 'F:\Atelier\_ci\_toolcache\Python\3.11.9\x64\python.exe' -m venv repo/.venv
           repo\.venv\Scripts\python.exe -m pip install --upgrade pip
           repo\.venv\Scripts\python.exe -m pip install (Get-ChildItem repo\sdk\atelier_sdk-*.whl).FullName
           repo\.venv\Scripts\python.exe -m pip install -r repo\packaging\requirements-windows.txt

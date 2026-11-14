@@ -55,6 +55,28 @@ jobs:
           $py = 'F:\Atelier\_ci\_toolcache\Python\3.11.9\x64'
           if (Test-Path $py) { "$py`n$py\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
 
+      - name: Pin domain versions
+        shell: pwsh
+        run: |
+          $dir = 'repo/.atelier'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $f = 'repo/.atelier/versions.json'
+          $old = if (Test-Path $f) { Get-Content $f -Raw } else { '' }
+          if ($old -match [regex]::Escape('"' + $env:KERNEL_VERSION + '"')) { "versions already pinned at $env:KERNEL_VERSION"; exit 0 }
+          $json = [ordered]@{
+            schema  = 1
+            kernel  = $env:KERNEL_VERSION
+            sdk     = $env:SDK_VERSION
+            updated = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          } | ConvertTo-Json
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $f), $json, (New-Object System.Text.UTF8Encoding($false)))
+          git -C repo config user.name 'Atelier Release'
+          git -C repo config user.email 'release@atelier.local'
+          git -C repo add .atelier/versions.json
+          git -C repo commit -q -m "chore(version): kernel $env:KERNEL_VERSION / sdk $env:SDK_VERSION"
+          git -C repo push origin HEAD
+          "pinned kernel $env:KERNEL_VERSION"
+
       - name: Check existing artifact
         id: existing
         shell: pwsh
@@ -134,7 +156,26 @@ jobs:
           $null = Gitea-UploadAsset -Tag $env:ARTIFACT_RELEASE -Path "$asset.sha256" -Clobber
           "assets now: " + ((Gitea-ReleaseAssetNames -Tag $env:ARTIFACT_RELEASE) -join ', ')
 
-
-
-
-
+      - name: Notify collector
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $body = [ordered]@{
+            ref = 'master'
+            inputs = [ordered]@{
+              domain         = 'scheduler'
+              kernel_version = $env:KERNEL_VERSION
+              sdk_version    = $env:SDK_VERSION
+              source_sha     = $env:SOURCE_SHA
+              asset          = "${{ steps.existing.outputs.asset }}"
+              release        = $env:ARTIFACT_RELEASE
+            }
+          } | ConvertTo-Json -Compress
+          $url = "$env:GITEA_URL/api/v1/repos/Atelier/dist-paid/actions/workflows/collect.yml/dispatches"
+          try {
+            Invoke-RestMethod -Uri $url -Method Post -Headers @{ Authorization = "token $($env:GITEA_TOKEN)" } `
+              -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30 | Out-Null
+            "notified collector for scheduler"
+          } catch {
+            "notify failed: HTTP $($_.Exception.Response.StatusCode.value__)"
+          }

@@ -55,7 +55,7 @@ jobs:
           $asset = "AtelierScheduler-k$env:KERNEL_VERSION-s$env:SDK_VERSION-$env:SOURCE_SHA.zip"
           "asset=$asset" >> $env:GITHUB_OUTPUT
           $names = @()
-          . .\gitea-release.ps1 -Repo 'atelier-scheduler'
+          if (-not (Test-Path .\gitea-release.ps1)) { Copy-Item repo\ci\gitea-release.ps1 -Force }; . .\gitea-release.ps1 -Repo 'atelier-scheduler'
           $names = Gitea-ReleaseAssetNames -Tag $env:ARTIFACT_RELEASE
           if (($env:FORCE -ne 'true') -and ($names -contains $asset)) {
             "skip=true" >> $env:GITHUB_OUTPUT
@@ -71,7 +71,7 @@ jobs:
           GH_TOKEN: ${{ secrets.ATELIER_RELEASE_TOKEN || github.token }}
         run: |
           New-Item -ItemType Directory -Force repo/sdk | Out-Null
-          . .\gitea-release.ps1 -Repo 'atelier-scheduler'
+          if (-not (Test-Path .\gitea-release.ps1)) { Copy-Item repo\ci\gitea-release.ps1 -Force }; . .\gitea-release.ps1 -Repo 'atelier-scheduler'
           $sdkName = "atelier_sdk-$env:SDK_VERSION-py3-none-any.whl"
           $null = Gitea-DownloadAsset -Repo 'Atelier-Kernel' -Tag "v$env:SDK_VERSION" -Name $sdkName -OutDir repo/sdk
           if (-not (Test-Path "repo/sdk/atelier_sdk-$env:SDK_VERSION-py3-none-any.whl")) { throw "SDK wheel missing" }
@@ -127,7 +127,7 @@ jobs:
         shell: pwsh
         run: |
           $asset = "${{ steps.existing.outputs.asset }}"
-          . .\gitea-release.ps1 -Repo 'atelier-scheduler'
+          if (-not (Test-Path .\gitea-release.ps1)) { Copy-Item repo\ci\gitea-release.ps1 -Force }; . .\gitea-release.ps1 -Repo 'atelier-scheduler'
           $null = Gitea-EnsureRelease -Tag $env:ARTIFACT_RELEASE -Title 'Atelier domain artifacts' -Notes 'Immutable per-domain build artifacts keyed by source SHA, kernel and SDK.' -Prerelease
           $null = Gitea-UploadAsset -Tag $env:ARTIFACT_RELEASE -Path $asset -Clobber
           $null = Gitea-UploadAsset -Tag $env:ARTIFACT_RELEASE -Path "$asset.sha256" -Clobber

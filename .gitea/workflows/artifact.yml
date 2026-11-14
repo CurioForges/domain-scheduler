@@ -1,6 +1,8 @@
 name: Build scheduler artifact
 
 on:
+  push:
+    branches: [master]
   workflow_dispatch:
     inputs:
       source_sha:
@@ -54,6 +56,25 @@ jobs:
         run: |
           $py = 'F:\Atelier\_ci\_toolcache\Python\3.11.9\x64'
           if (Test-Path $py) { "$py`n$py\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+
+      - name: Resolve versions
+        shell: pwsh
+        run: |
+          $kv = $env:KERNEL_VERSION
+          $sv = $env:SDK_VERSION
+          if (-not $kv -or -not $sv) {
+            $f = 'repo/.atelier/versions.json'
+            if (Test-Path $f) {
+              $m = Get-Content $f -Raw | ConvertFrom-Json
+              if (-not $kv) { $kv = $m.kernel }
+              if (-not $sv) { $sv = $m.sdk }
+            }
+          }
+          if (-not $kv) { throw 'cannot resolve kernel version: no input and .atelier/versions.json missing' }
+          if (-not $sv) { $sv = $kv }
+          "KERNEL_VERSION=$kv" >> $env:GITHUB_ENV
+          "SDK_VERSION=$sv" >> $env:GITHUB_ENV
+          "versions: kernel=$kv sdk=$sv (source=$($(if ($env:GITHUB_EVENT_NAME -eq 'push') { 'versions.json' } else { 'dispatch input' })))"
 
       - name: Pin domain versions
         shell: pwsh

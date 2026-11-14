@@ -160,7 +160,9 @@ jobs:
         run: |
           $payload = "stage/payload"
           New-Item -ItemType Directory -Force $payload | Out-Null
-          Copy-Item stage/atelier-scheduler $payload -Recurse -Force
+          $link = Join-Path $payload 'atelier-scheduler'
+          if (Test-Path $link) { Remove-Item $link -Recurse -Force -ErrorAction SilentlyContinue }
+          New-Item -ItemType Junction -Path $link -Target (Resolve-Path 'stage/atelier-scheduler').Path | Out-Null
           $meta = [ordered]@{
             schema = 1
             domain = 'scheduler'
@@ -174,7 +176,11 @@ jobs:
           }
           $meta | ConvertTo-Json -Depth 5 | Set-Content stage/artifact.json -Encoding UTF8
           $asset = "${{ steps.existing.outputs.asset }}"
-          Compress-Archive -Path stage/artifact.json, $payload -DestinationPath $asset -Force
+          & tar.exe -a --options zip:compression-level=1 -cf $asset -C stage artifact.json payload 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $asset)) {
+            "tar 打包失败，回退 Compress-Archive"
+            Compress-Archive -Path stage/artifact.json, $payload -DestinationPath $asset -Force
+          }
           $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
           $hash | Set-Content "$asset.sha256" -Encoding ASCII
 

@@ -74,6 +74,8 @@ jobs:
           if (-not $sv) { $sv = $kv }
           "KERNEL_VERSION=$kv" >> $env:GITHUB_ENV
           "SDK_VERSION=$sv" >> $env:GITHUB_ENV
+          if (-not $env:ARTIFACT_RELEASE) { "ARTIFACT_RELEASE=domain-artifacts" >> $env:GITHUB_ENV }
+          if (-not $env:FORCE) { "FORCE=false" >> $env:GITHUB_ENV }
           "versions: kernel=$kv sdk=$sv (source=$($(if ($env:GITHUB_EVENT_NAME -eq 'push') { 'versions.json' } else { 'dispatch input' })))"
 
       - name: Pin domain versions

@@ -42,6 +42,8 @@ jobs:
   build:
     runs-on: windows-x64
     env:
+      GITEA_TOKEN: ${{ secrets.ATELIER_PAT }}
+      GITEA_URL: https://atelier.hurcaguari.top
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       KERNEL_VERSION: ${{ inputs.kernel_version }}

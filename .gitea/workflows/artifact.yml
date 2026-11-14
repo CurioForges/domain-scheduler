@@ -71,6 +71,7 @@ jobs:
       - name: Resolve versions
         shell: pwsh
         run: |
+          git config --global --add safe.directory '*' 2>$null
           $kv = $env:KERNEL_VERSION
           $sv = $env:SDK_VERSION
           if (-not $kv -or -not $sv) {
@@ -99,6 +100,7 @@ jobs:
             "domain version bump: $prev -> $dv"
           }
           "DOMAIN_VERSION=$dv" >> $env:GITHUB_ENV
+          "ARTIFACT_RELEASE=v$dv" >> $env:GITHUB_ENV
 
           "versions: kernel=$kv sdk=$sv (source=$($(if ($env:GITHUB_EVENT_NAME -eq 'push') { 'versions.json' } else { 'dispatch input' })))"
 

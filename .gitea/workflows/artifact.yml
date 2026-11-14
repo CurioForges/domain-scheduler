@@ -143,10 +143,13 @@ jobs:
         shell: pwsh
         run: |
           & 'F:\Atelier\_ci\_toolcache\Python\3.11.9\x64\python.exe' -m venv repo/.venv
+          $env:PIP_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'pip-cache'
+          $env:PIP_DISABLE_PIP_VERSION_CHECK = '1'
+          "pip cache: $env:PIP_CACHE_DIR"
           repo\.venv\Scripts\python.exe -m pip install --upgrade pip
-          repo\.venv\Scripts\python.exe -m pip install (Get-ChildItem repo\sdk\atelier_sdk-*.whl).FullName
-          repo\.venv\Scripts\python.exe -m pip install -r repo\packaging\requirements-windows.txt
-          repo\.venv\Scripts\python.exe -m pip install nuitka ordered-set zstandard cython setuptools uv
+          repo\.venv\Scripts\python.exe -m pip install --no-compile (Get-ChildItem repo\sdk\atelier_sdk-*.whl).FullName
+          repo\.venv\Scripts\python.exe -m pip install --no-compile -r repo\packaging\requirements-windows.txt
+          repo\.venv\Scripts\python.exe -m pip install --no-compile nuitka ordered-set zstandard cython setuptools uv
 
       - name: Build scheduler host
         if: steps.existing.outputs.skip != 'true'

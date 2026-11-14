@@ -114,6 +114,7 @@ $entry = Join-Path $build "entry_$Domain.py"
 $nuitkaArgs = @(
     '-m', 'nuitka',
     '--standalone',
+    "--jobs=$([Environment]::ProcessorCount)",
     '--assume-yes-for-downloads',
     "--output-dir=$OutDir",
     "--output-filename=$($spec.Filename)",

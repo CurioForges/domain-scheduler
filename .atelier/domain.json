@@ -1,4 +1,5 @@
 {
     "asset_prefix":  "AtelierScheduler",
-    "domain":  "scheduler"
+    "domain":  "scheduler",
+    "kind":  "domain"
 }

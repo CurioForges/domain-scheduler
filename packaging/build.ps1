@@ -159,6 +159,8 @@ $nuitkaArgs = @(
     '--windows-console-mode=force',
     '--no-deployment-flag=excluded-module-usage',
     '--include-module=ctypes.util',
+    '--include-module=ctypes.wintypes',
+    '--include-package=multiprocessing',
     '--include-module=_ctypes',
     '--remove-output'
 ) + $spec.Include + $script:NoFollowMore + @($entry)

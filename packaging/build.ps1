@@ -158,6 +158,8 @@ $nuitkaArgs = @(
     "--output-filename=$($spec.Filename)",
     '--windows-console-mode=force',
     '--no-deployment-flag=excluded-module-usage',
+    '--include-module=ctypes.util',
+    '--include-module=_ctypes',
     '--remove-output'
 ) + $spec.Include + $script:NoFollowMore + @($entry)
 

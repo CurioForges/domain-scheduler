@@ -64,14 +64,14 @@ $spec = switch ($Domain) {
     'scheduler' {
         @{
             Filename = 'atelier-scheduler.exe'
-            Entry = "import asyncio`nfrom domains.scheduler.domain import main`n`nif __name__ == '__main__':`n    asyncio.run(main())`n"
+            Entry = "import asyncio`nimport os`nimport sys`n_root = os.environ.get('ATELIER_ROOT', '').strip()`nif _root:`n    sys.path.insert(0, os.path.join(_root, 'runtime-site-packages'))`nfrom domains.scheduler.domain import main`n`nif __name__ == '__main__':`n    asyncio.run(main())`n"
             Include = @('--include-package=domains.scheduler', '--include-package=atelier_sdk')
         }
     }
     'pipelines' {
         @{
             Filename = 'atelier-pipelines-host.exe'
-            Entry = "import asyncio`nfrom domains.pipelines.domain import main`n`nif __name__ == '__main__':`n    asyncio.run(main())`n"
+            Entry = "import asyncio`nimport os`nimport sys`n_root = os.environ.get('ATELIER_ROOT', '').strip()`nif _root:`n    sys.path.insert(0, os.path.join(_root, 'runtime-site-packages'))`nfrom domains.pipelines.domain import main`n`nif __name__ == '__main__':`n    asyncio.run(main())`n"
             Include = @(
                 '--include-package=domains.pipelines',
                 '--include-package=atelier_sdk',
@@ -102,6 +102,9 @@ $spec = switch ($Domain) {
                 '--nofollow-import-to=librosa',
                 '--nofollow-import-to=numba',
                 '--nofollow-import-to=llvmlite',
+                '--include-package=zoneinfo',
+                '--include-module=_zoneinfo',
+                '--include-package=tzdata',
                 '--no-deployment-flag=excluded-module-usage',
                 '--include-module=pydoc'
             )
@@ -154,6 +157,7 @@ $nuitkaArgs = @(
     "--output-dir=$OutDir",
     "--output-filename=$($spec.Filename)",
     '--windows-console-mode=force',
+    '--no-deployment-flag=excluded-module-usage',
     '--remove-output'
 ) + $spec.Include + $script:NoFollowMore + @($entry)
 

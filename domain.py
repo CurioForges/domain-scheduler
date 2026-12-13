@@ -7,6 +7,7 @@ from atelier_sdk import AtelierDomain
 from .impl.service import JobSchedulerService
 from .impl.publish_service import PublishService
 from . import statistics
+from .handler_contracts import CONTRACTS, EVENT_CONTRACTS
 
 
 
@@ -24,9 +25,8 @@ class SchedulerDomain:
         self.service=JobSchedulerService(self.sdk,{},PublishService(self.sdk))
         self.worker=None
         self.checkpoint_cleaner=None
-        for name in ('ping','pipeline_registry_update','list','get','submit','retry','cancel','progress','create','start','delete',
-                     'stats','trends','breakdown','publish_stats','source_metadata_update'):
-            self.sdk.handler(name)(getattr(self,'list_jobs' if name=='list' else name))
+        for name, contract in CONTRACTS.items():
+            self.sdk.handler(name, contract)(getattr(self,'list_jobs' if name=='list' else name))
         for name,method in {'job_requested':'on_job_requested','schedule_due':'on_schedule_due',
                             'monitor_discovered':'on_monitor_discovered','republish':'on_job_republish',
                             'publish_discard':'on_publish_discard','channel_targets_edit':'on_channel_targets_edit',
@@ -42,7 +42,7 @@ class SchedulerDomain:
                 await fn(msg.data)
             return {'accepted':True}
         handler.__doc__=fn.__doc__ or f'调度域业务命令 {name}。'
-        self.sdk.handler(name)(handler)
+        self.sdk.handler(name, EVENT_CONTRACTS[name])(handler)
 
     def ping(self,msg):
         """查询调度域就绪状态、原生服务与业务执行并发。"""

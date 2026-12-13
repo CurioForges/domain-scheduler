@@ -67,7 +67,9 @@ ENVELOPE_REGISTRY = obj({
     "revision": {"type": "integer", "minimum": 1},
     "pipelines": array(obj({"id": ID, "target": TEXT, "label": TEXT,
                             "defaults": MAP, "create_spec": array(MAP)}, ["id"], open_record=True)),
-})
+    "engine_requirements": obj({"engines": array(TEXT),
+                                "pipelines": {"type": "object", "additionalProperties": array(TEXT)}}),
+}, ["owner_epoch", "revision", "pipelines"])
 TARGET = {"anyOf": [TEXT, obj({"connection_id": ID, "visibility": nullable(TEXT),
                                 "declaration": nullable(TEXT)}, ["connection_id"])]}
 FILTERS = {name: ID for name in statistics.FILTER_FIELDS}
@@ -143,7 +145,8 @@ CONTRACTS = {
              "concurrency": 1, "pipeline_owner_epoch": None, "pipeline_revision": 0, "pipeline_registry_stale": True}),
     "pipeline_registry_update": contract("接收管线域完整声明快照。", "Durable", ENVELOPE_REGISTRY,
         obj({"accepted": TRUE, "pipeline_count": COUNT}),
-        {"owner_epoch": "1", "revision": 1, "pipelines": []}, {"accepted": True, "pipeline_count": 0}),
+        {"owner_epoch": "1", "revision": 1, "pipelines": [], "engine_requirements": {"engines": [], "pipelines": {}}},
+        {"accepted": True, "pipeline_count": 0}),
     "list": contract("读取持久任务、当前进度与管线执行结果。", "Ephemeral", EMPTY,
         obj({"jobs": array(JOB_VIEW), "concurrency": {"const": 1}}), {}, {"jobs": [], "concurrency": 1}),
     "get": contract("按任务 ID 查询任务及当前执行尝试。", "Ephemeral", JOB_ID, JOB_VIEW, JOB, JOB_EXAMPLE),

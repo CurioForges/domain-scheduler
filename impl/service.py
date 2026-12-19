@@ -405,7 +405,7 @@ class JobSchedulerService:
             execution_id = p.get('execution_id')
             if not isinstance(execution_id, str) or not execution_id:
                 raise ValueError('成功管线结果缺少执行身份，不能确认检查点清理')
-            details = {'checkpoint_cleanup_pending': {
+            details = {'execution_id': execution_id, 'checkpoint_cleanup_pending': {
                 'job_id': job_id, 'reason': 'succeeded',
                 'attempt': p.get('attempt', 1), 'execution_id': execution_id}}
             if isinstance(p['result'], dict) and p['result'].get('video_duration_sec'):

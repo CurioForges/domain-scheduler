@@ -6,30 +6,17 @@ video_translate 的 B站编排/字幕/章节随 #7 迁入,B站直连路径整支
     > channel_id(发布时读 scheduler_channel_targets 绑定,未绑定显式失败)
     > 全无 → 显式失败,禁静默回退;
   · 同任务同平台仅投一次(dedup,重复目标告警跳过);
-  · 统一全量 packet(publish_data 结构)——主服务不挑平台不裁剪,
-    publishers 各平台步骤自取所需;本地文件路径统一转绝对
-    (引擎独立进程 cwd 不同,此处是 packet 出闸唯一出口);
+  · 统一全量 packet 携带 C4 文件引用，publishers 各平台步骤自取所需；
   · 送发布 = publishers.publish Durable RPC，一条消息一个平台目标，返回受理 TaskView；
     终态由 scheduler.publish_finished 回流，按 task_id 查询公开 TaskView 确认。
 """
 from __future__ import annotations
-import json
 import re
 import time
-import os
-from pathlib import Path
 from typing import Any
 from ..schema import ChannelTargets, _norm_target
 from ..records import SchedulerRecords
 from ..publish_state import validate_task, RetryLinkPending
-def _runtime_root() -> Path:
-    raw = os.environ.get('ATELIER_ROOT', '').strip()
-    return Path(raw).expanduser().resolve() if raw else Path.cwd()
-
-
-def _jobs_dir() -> Path:
-    return _runtime_root() / 'data' / 'pipelines' / 'jobs'
-
 _TARGETS_TABLE = 'scheduler_channel_targets'
 _YTID_PATTERNS = ('(?:youtube\\.com/watch\\?v=)([A-Za-z0-9_-]{6,})', '(?:youtu\\.be/)([A-Za-z0-9_-]{6,})', '(?:youtube\\.com/shorts/)([A-Za-z0-9_-]{6,})')
 
@@ -157,41 +144,52 @@ class PublishService:
         return {t['platform']: {'status': 'pending', 'account': t['account_ref'], 'account_key':t['account_key'], 'account_name': t['name'], 'detail': ''} for t in resolved}
 
     @staticmethod
-    def _abs(p: str) -> str:
-        return str(Path(p).resolve()) if p else ''
+    def _object_ref(ref: dict[str, Any]) -> dict[str, str]:
+        return {'owner': ref['owner'], 'virtual_path': ref['virtual_path']}
 
-    def _subtitle_tracks(self, outputs: dict[str, Any], *, target_key: str, source_key: str) -> list[list[str]]:
-        """字幕轨 [[path, raw_lang], ...](引擎侧 normalize 语言码);缺文件跳过。
-        raw_lang 用管线产物的 target_lang/source_lang,引擎照旧归一(旧语义不变)。"""
+    def _subtitle_tracks(self, outputs: dict[str, Any], objects: dict[str, Any], *, target_key: str, source_key: str) -> list[list[Any]]:
+        """字幕轨 [[C4 引用, raw_lang], ...]，语言码由消费方归一。"""
         target_lang = str(outputs.get('target_lang') or '').strip()
         source_lang = str(outputs.get('source_lang') or '').strip()
-        tracks: list[list[str]] = []
-        for key, lang in ((target_key, target_lang), (source_key, source_lang)):
-            p = str(outputs.get(key) or '').strip()
-            if p and Path(p).exists():
-                tracks.append([self._abs(p), lang])
-        return tracks
+        return [[self._object_ref(objects[key]), lang]
+                for key, lang in ((target_key, target_lang), (source_key, source_lang))
+                if key in objects]
 
-    def build_content_packet(self, *, outputs: dict[str, Any], source_url: str, is_portrait: bool) -> dict[str, Any]:
+    def build_content_packet(self, *, outputs: dict[str, Any], objects: dict[str, Any], source_url: str, is_portrait: bool) -> dict[str, Any]:
         """管线产物 → 平台无差别的内容全集(不含 platform 路由章)。"""
         title = str(outputs.get('generated_title') or '').strip() or '未命名'
         short = str(outputs.get('generated_short_title') or '').strip() or title
-        covers = {'16:9': self._abs(str(outputs.get('cover_image') or '')), '4:3': self._abs(str(outputs.get('cover_image_4_3') or '')), '1:1': self._abs(str(outputs.get('cover_image_1_1') or '')), '3:4': self._abs(str(outputs.get('cover_image_3_4') or ''))}
-        parts = [{'title': '主视频', 'path': self._abs(str(outputs.get('final_video') or ''))}]
-        orig_video = self._abs(str(outputs.get('orig_video') or ''))
-        if orig_video:
-            parts.append({'title': '原版', 'path': orig_video})
+        cover_fields = {'16:9': 'cover_image', '4:3': 'cover_image_4_3',
+                        '1:1': 'cover_image_1_1', '3:4': 'cover_image_3_4'}
+        covers = {ratio: self._object_ref(objects[field])
+                  for ratio, field in cover_fields.items() if field in objects}
+        parts = [{'title': '主视频', 'path': self._object_ref(objects['final_video'])}]
+        if 'orig_video' in objects:
+            parts.append({'title': '原版', 'path': self._object_ref(objects['orig_video'])})
         description = str(outputs.get('generated_description') or '')
         yt_id = _extract_youtube_video_id(source_url)
         if yt_id and f'原视频ID：{yt_id}' not in description:
             description = (description + f'\n\n原视频ID：{yt_id}').strip()
-        return {'titles': {'short': short, 'long': title}, 'description': description, 'tags': [str(t) for t in outputs.get('generated_tags') or []], 'cover': {k: v for k, v in covers.items() if v}, 'is_portrait': is_portrait, 'parts': parts, 'chapters': list(outputs.get('generated_chapters') or []), 'subtitles': self._subtitle_tracks(outputs, target_key='target_subtitle', source_key='source_subtitle'), 'p2_subtitles': self._subtitle_tracks(outputs, target_key='orig_target_subtitle', source_key='orig_source_subtitle'), 'source_url': source_url, 'subcollection': str(outputs.get('series') or ''), 'requested_at': int(time.time() * 1000)}
+        return {
+            'titles': {'short': short, 'long': title},
+            'description': description,
+            'tags': [str(t) for t in outputs.get('generated_tags') or []],
+            'cover': covers,
+            'is_portrait': is_portrait,
+            'parts': parts,
+            'chapters': list(outputs.get('generated_chapters') or []),
+            'subtitles': self._subtitle_tracks(outputs, objects, target_key='target_subtitle', source_key='source_subtitle'),
+            'p2_subtitles': self._subtitle_tracks(outputs, objects, target_key='orig_target_subtitle', source_key='orig_source_subtitle'),
+            'source_url': source_url,
+            'subcollection': str(outputs.get('series') or ''),
+            'requested_at': int(time.time() * 1000),
+        }
 
-    def build_packet(self, *, platform_type: str, account_ref: str, outputs: dict[str, Any], source_url: str, is_portrait: bool, visibility: str='', declaration: str='') -> dict[str, Any]:
+    def build_packet(self, *, platform_type: str, account_ref: str, outputs: dict[str, Any], objects: dict[str, Any], source_url: str, is_portrait: bool, visibility: str='', declaration: str='') -> dict[str, Any]:
         """内容全集 + 平台路由章 + 该目标边的发布设置(visibility/declaration)。内容对所有
         平台一致;路由章 platform_type 定位账号;发布设置来自 (频道×账号) 边,是发布参数而非
         内容裁剪(分区 tid 由引擎经 B站 predict 自决,不进包)。"""
-        content = self.build_content_packet(outputs=outputs, source_url=source_url, is_portrait=is_portrait)
+        content = self.build_content_packet(outputs=outputs, objects=objects, source_url=source_url, is_portrait=is_portrait)
         packet = {'platform': {'type': platform_type, 'connection_id': account_ref}, **content}
         if visibility:
             packet['visibility'] = visibility
@@ -199,56 +197,39 @@ class PublishService:
             packet['declaration'] = declaration
         return packet
 
-    async def _object_path(self, ref: dict[str, Any], field: str) -> str:
-        """按逻辑路径解析 C4 文件对象；不可用即发布失败，不回落猜测路径。"""
-        virtual_path = str((ref or {}).get('virtual_path') or '')
-        if not virtual_path:
-            raise PublishFailedError(f'C4 对象缺失: {field}')
-        data = await self.sdk.get_object(virtual_path, (ref or {}).get('owner'))
-        path = str((data or {}).get('physical_path') or '')
-        if not path or not Path(path).is_file():
-            raise PublishFailedError(f'C4 对象不可用: {field} {virtual_path}')
-        return path
+    async def _execution_objects(self, job: dict[str, Any]) -> dict[str, Any]:
+        filters = {'job_id': job['job_id'], 'status': 'succeeded',
+                   'attempt': (job.get('pipeline_params') or {}).get('attempt', 1)}
+        if job.get('execution_id'):
+            filters['execution_id'] = job['execution_id']
+        audit = await self.sdk.storage_query(
+            domain='pipelines', category='pipelines_execution_runs', filter=filters, limit=2)
+        if len(audit['items']) != 1:
+            raise PublishFailedError('未找到唯一的当前成功管线执行结果')
+        return audit['items'][0]['data']['output'].get('objects') or {}
 
     async def _summary_outputs(self, job: dict[str, Any]) -> dict[str, Any]:
-        """摘要直接存在内核数据库(pipelines_job_summaries)；老任务回落对象/文件。"""
-        job_id = str(job['job_id'])
-        try:
-            result = await self.sdk.storage_query(
-                domain='pipelines', category='pipelines_job_summaries',
-                filter={'job_id': job_id}, limit=1)
-            query = result.get('data') if isinstance(result, dict) and 'data' in result else result
-            rows = (query or {}).get('items') or []
-            if rows:
-                outputs = (rows[0].get('data') or {}).get('outputs')
-                if isinstance(outputs, dict):
-                    return outputs
-        except Exception:  # noqa: BLE001 - 查库失败继续走旧回落
-            pass
-        output = job.get('output') or {}
-        ref = (output.get('summary') or {})
-        if ref.get('virtual_path'):
-            path = await self._object_path(ref, 'summary')
-            return json.loads(Path(path).read_text(encoding='utf-8')).get('outputs') or {}
-        summary_path = _jobs_dir() / job_id / 'pipeline_summary.json'
-        if not summary_path.is_file():
-            raise PublishFailedError(f'pipeline_summary.json 不存在: {summary_path}')
-        return json.loads(summary_path.read_text(encoding='utf-8')).get('outputs') or {}
+        """管线摘要提供发布文案和语言信息。"""
+        summary = await self.sdk.storage_query(
+            domain='pipelines', category='pipelines_job_summaries',
+            filter={'job_id': job['job_id']}, limit=1)
+        if not summary['items']:
+            raise PublishFailedError(f"管线摘要不存在: {job['job_id']}")
+        return summary['items'][0]['data']['outputs']
 
     async def prepare_publications(self, job: dict[str, Any]) -> list[dict]:
         """完整内容包保持原样；返回逐平台派发计划，不在此裁剪平台不消费的字段。"""
         if not (job.get('pipeline_params') or {}).get('publish_to_platform'):
             return []
+        objects = await self._execution_objects(job)
+        if 'final_video' not in objects:
+            raise PublishFailedError('未找到可发布视频的 C4 引用')
         outputs = await self._summary_outputs(job)
-        for field, ref in ((job.get('output') or {}).get('objects') or {}).items():
-            if isinstance(ref, dict) and ref.get('virtual_path'):
-                outputs[field] = await self._object_path(ref, field)
-        video=str(outputs.get('final_video') or '')
-        if not video or not Path(video).is_file():
-            raise PublishFailedError(f"未找到可发布视频: {video or '(空)'}")
+        ref = objects['final_video']
+        video = (await self.sdk.get_object(ref['virtual_path'], ref['owner']))['physical_path']
         metadata=(await self.sdk.request('engines.FfmpegTool','Durable',data={'path':video}))['data']
         targets=await self._resolve_targets(job)
-        content=self.build_content_packet(outputs=outputs,source_url=str(job.get('video_url') or ''),
+        content=self.build_content_packet(outputs=outputs,objects=objects,source_url=str(job.get('video_url') or ''),
                                           is_portrait=metadata['height']>metadata['width']>0)
         collection=(job.get('pipeline_params') or {}).get('collection')
         if collection:content['collection']=str(collection)

@@ -108,7 +108,7 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
             return {'data': [{'platform': 'bilibili', 'account_id': 'account', 'key': 'bilibili:account',
                               'lifecycle_state': 'active'}]}
         if target == 'engines.FfmpegTool':
-            self.assertEqual((message_type, data), ('Durable', {'path': self.physical_path}))
+            self.assertEqual((message_type, data), ('Durable', {'path': self.ref('current', 'final_video')}))
             return {'data': {'width': 720, 'height': 1280}}
         if target == 'pipelines.cleanup':
             self.assertEqual(data, {'job_id': 'job', 'reason': 'succeeded',
@@ -163,7 +163,7 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.assertEqual(len(self.packets), 1)
         self.assert_content(self.packets[0])
-        self.sdk.get_object.assert_awaited_once_with(self.ref('current', 'final_video')['virtual_path'], 'pipelines')
+        self.sdk.get_object.assert_not_awaited()
         self.assertEqual(self.row['status'], 'succeeded')
         self.assertIsNone(self.row['checkpoint_cleanup_pending'])
         self.assertEqual(self.row['publish_status'], 'pending')
@@ -188,7 +188,7 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.packets), 2)
         self.assert_content(self.packets[1])
         self.sdk.send.assert_not_awaited()
-        self.sdk.get_object.assert_awaited_once_with(self.ref('current', 'final_video')['virtual_path'], 'pipelines')
+        self.sdk.get_object.assert_not_awaited()
         self.assertEqual(self.row['publish_payload']['targets']['bilibili']['task_id'], 'publication')
 
     async def test_missing_execution_excludes_stale_attempt_and_other_execution(self):

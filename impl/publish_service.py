@@ -225,8 +225,7 @@ class PublishService:
         if 'final_video' not in objects:
             raise PublishFailedError('未找到可发布视频的 C4 引用')
         outputs = await self._summary_outputs(job)
-        ref = objects['final_video']
-        video = (await self.sdk.get_object(ref['virtual_path'], ref['owner']))['physical_path']
+        video = self._object_ref(objects['final_video'])
         metadata=(await self.sdk.request('engines.FfmpegTool','Durable',data={'path':video}))['data']
         targets=await self._resolve_targets(job)
         content=self.build_content_packet(outputs=outputs,objects=objects,source_url=str(job.get('video_url') or ''),

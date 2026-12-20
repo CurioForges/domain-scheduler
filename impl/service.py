@@ -104,7 +104,8 @@ class JobSchedulerService:
             result['source_duration_sec']=float(source_duration_sec)
         return result
 
-    async def create_job(self, *, video_url: str, target_lang: str='zh', priority: int=5,
+    async def create_job(self, *, video_url: str='', source_file: dict[str, str] | None=None,
+                         target_lang: str='zh', priority: int=5,
                          pipeline_params: dict | None=None, task_type: str='video_translate',
                          title: str | None=None, thumbnail: str | None=None,
                          source_duration_sec: float | None=None) -> dict[str, Any]:
@@ -112,9 +113,9 @@ class JobSchedulerService:
         if task_type not in self.pipeline_specs:raise ValueError(f'管线处理器不可用: {task_type}')
         entry = self.pipeline_specs[task_type]
         vu = video_url.strip()
-        if not vu:raise ValueError('视频源不能为空')
+        if not vu and source_file is None:raise ValueError('视频源不能为空')
         source_metadata=self._source_metadata(title,thumbnail,source_duration_sec)
-        if entry.get('dedup_by_video_url', False):
+        if vu and entry.get('dedup_by_video_url', False):
             existing = await self.find_by_video_url(vu)
             if existing is not None:
                 # Explicitly supplied source facts can fill missing display fields,
@@ -141,7 +142,10 @@ class JobSchedulerService:
                 publish_payload = {'targets': snap}
             except Exception as exc:
                 self.sdk.logger.info(('发布目标暂未定格(建任务不阻塞,出闸时现读现解析)job=%s:%s' % (job_id[:8], exc)), layer='SCHEDULER', component='Scheduler')
-        await self.records.create_job({'job_id': job_id, 'video_url': vu, 'task_type': task_type, 'target_lang': target_lang.strip(), 'status': JobStatus.IDLE, 'priority': priority, 'pipeline_params': params or None, 'channel_id': channel_id, 'publish_payload': publish_payload, 'created_at': now, 'updated_at': now, **source_metadata})
+        source: dict[str, Any] = {'video_url': vu}
+        if source_file is not None:
+            source['source_file'] = source_file
+        await self.records.create_job({'job_id': job_id, **source, 'task_type': task_type, 'target_lang': target_lang.strip(), 'status': JobStatus.IDLE, 'priority': priority, 'pipeline_params': params or None, 'channel_id': channel_id, 'publish_payload': publish_payload, 'created_at': now, 'updated_at': now, **source_metadata})
         self.sdk.logger.info(('任务已建立 job=%s type=%s url=%s(idle,待启动)' % (job_id[:8], task_type, vu[:60])), layer='SCHEDULER', component='Scheduler')
         return {'job_id': job_id, 'status': JobStatus.IDLE, 'deduped': False}
 

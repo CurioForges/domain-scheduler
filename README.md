@@ -4,10 +4,14 @@
 
 本域拥有任务队列、状态机、业务重试、URL 去重、恢复及发布状态。通过本域 `scheduler.pipeline_registry_update` 接收管线拥有方的 Durable 完整声明，按 owner_epoch/revision 原子替换；上游恢复通过 `pipelines.consumer_ready` 重放。
 
-## 新建任务的来源展示信息
+## 任务来源及展示信息
 
-`scheduler.create` / `scheduler.submit` 在现有参数之外接受三个可选顶层字段
-（与 video_url 同层，不放进 pipeline_params）：
+`scheduler.create` 和 `scheduler.submit` 的顶层来源字段二选一：
+`video_url` 或 `source_file: {owner, virtual_path}`。调用方传入已导入文件的 C4 引用。
+本地任务的记录和任务视图使用空字符串作为 `video_url`，并保留原 `source_file`。
+首次执行和重试均通过 `pipelines.<task_type>` 的 `row` 透传该引用。去重继续按管线声明匹配 URL。
+
+三个可选的顶层展示字段：
 
 | 字段 | 校验与规范化 | 含义 |
 | --- | --- | --- |

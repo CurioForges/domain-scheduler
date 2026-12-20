@@ -47,9 +47,14 @@ JOB_REQUEST_FIELDS = {
     "priority": INT, "pipeline_params": nullable(MAP),
 }
 SOURCE_FIELDS = {"title": nullable(TEXT), "thumbnail": nullable(TEXT), "source_duration_sec": nullable(NUM)}
-CREATE_FIELDS = {**JOB_REQUEST_FIELDS, **SOURCE_FIELDS}
+SOURCE_FILE = obj({"owner": ID, "virtual_path": ID})
+CREATE_FIELDS = {**JOB_REQUEST_FIELDS, **SOURCE_FIELDS, "source_file": SOURCE_FILE}
+CREATE_REQUEST = {
+    **obj(CREATE_FIELDS, []),
+    "oneOf": [{"required": ["video_url"]}, {"required": ["source_file"]}],
+}
 JOB_VIEW_FIELDS = {
-    **JOB_REF, **CREATE_FIELDS, "id": ID, "channel_id": TEXT,
+    **JOB_REF, **CREATE_FIELDS, "video_url": TEXT, "id": ID, "channel_id": TEXT,
     "pipeline": ID, "params": MAP, "attempt": INT, "percent": NUM,
     "progress": NUM, "progress_message": nullable(TEXT), "error": nullable(TEXT),
     "output": {"type": ["object", "array", "string", "number", "boolean", "null"]},
@@ -150,10 +155,10 @@ CONTRACTS = {
     "list": contract("读取持久任务、当前进度与管线执行结果。", "Ephemeral", EMPTY,
         obj({"jobs": array(JOB_VIEW), "concurrency": {"const": 1}}), {}, {"jobs": [], "concurrency": 1}),
     "get": contract("按任务 ID 查询任务及当前执行尝试。", "Ephemeral", JOB_ID, JOB_VIEW, JOB, JOB_EXAMPLE),
-    "create": contract("创建待启动任务并返回去重结果。", "Durable", obj(CREATE_FIELDS, ["video_url"]),
+    "create": contract("从 URL 或 C4 文件创建待启动任务并返回去重结果。", "Durable", CREATE_REQUEST,
         obj({**JOB_REF, "deduped": BOOL}), {"video_url": VIDEO_URL}, {**JOB, "status": "idle", "deduped": False}),
-    "submit": contract("创建并排队任务，返回当前任务视图和去重结果。", "Durable",
-        obj(CREATE_FIELDS, ["video_url"]),
+    "submit": contract("从 URL 或 C4 文件创建并排队，返回任务视图和去重结果。", "Durable",
+        CREATE_REQUEST,
         obj({**JOB_VIEW_FIELDS, "deduplicated": BOOL}, [*JOB_VIEW_REQUIRED, "deduplicated"], open_record=True),
         {"video_url": VIDEO_URL}, {**JOB_EXAMPLE, "status": "queued", "deduplicated": False}),
     "start": contract("将已有任务加入执行队列。", "Durable", JOB_ID,

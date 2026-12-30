@@ -122,7 +122,9 @@ class JobSchedulerService:
                 # while job identity, parameters and execution state remain intact.
                 missing={key:value for key,value in source_metadata.items()
                          if existing.get(key) in (None,'') and value not in (None,'')}
-                if missing:await self._update(existing['job_id'],**missing)
+                if missing:
+                    await self._update(existing['job_id'],**missing)
+                    await self._notify('scheduler/job/source_metadata_changed', {'job_id':existing['job_id'], **missing})
                 return {'job_id': existing['job_id'], 'status': existing['status'], 'deduped': True}
         params = dict(pipeline_params or {})
         params=(await self.sdk.request('pipelines.validate','Ephemeral',data={'pipeline':task_type,'params':params}))['data']['params']
@@ -146,6 +148,7 @@ class JobSchedulerService:
         if source_file is not None:
             source['source_file'] = source_file
         await self.records.create_job({'job_id': job_id, **source, 'task_type': task_type, 'target_lang': target_lang.strip(), 'status': JobStatus.IDLE, 'priority': priority, 'pipeline_params': params or None, 'channel_id': channel_id, 'publish_payload': publish_payload, 'created_at': now, 'updated_at': now, **source_metadata})
+        await self._notify('scheduler/job/created', {'job_id':job_id, 'status':JobStatus.IDLE, 'task_type':task_type})
         self.sdk.logger.info(('任务已建立 job=%s type=%s url=%s(idle,待启动)' % (job_id[:8], task_type, vu[:60])), layer='SCHEDULER', component='Scheduler')
         return {'job_id': job_id, 'status': JobStatus.IDLE, 'deduped': False}
 

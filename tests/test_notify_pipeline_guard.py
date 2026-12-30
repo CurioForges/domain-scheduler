@@ -50,6 +50,50 @@ class NotifyPipelineGuardTests(unittest.TestCase):
         asyncio.run(service._notify('scheduler/job/cancel_signal', {'job_id': 'j1'}))
         self.assertIn('pipelines.cancel', _targets(sdk))
 
+    def _creation_service(self, *, dedup=False):
+        service,sdk=_service('Active')
+        service.pipeline_registry_stale=False
+        service.pipeline_specs={'video_translate':{'dedup_by_video_url':dedup}}
+        service.records=AsyncMock()
+        service._publish=None
+        service._update=AsyncMock()
+        service.find_by_video_url=AsyncMock(return_value=None)
+        sdk.request=AsyncMock(return_value={'data':{'params':{}}})
+        return service,sdk
+
+    def test_creation_notifies_only_after_persistence(self):
+        service,sdk=self._creation_service()
+        order=[]
+        async def save(row):order.append(('persist',row['job_id']))
+        async def request(target,*args,**kwargs):
+            if target=='pipelines.validate':return {'data':{'params':{}}}
+            order.append(('notify',kwargs['data']['job_id']))
+            self.assertEqual(kwargs['data']['topic'],'scheduler/job/created')
+            self.assertEqual(kwargs['data']['status'],'idle')
+            return {'data':{}}
+        service.records.create_job.side_effect=save
+        sdk.request.side_effect=request
+        result=asyncio.run(service.create_job(video_url='https://example.invalid/test'))
+        self.assertEqual(order,[('persist',result['job_id']),('notify',result['job_id'])])
+        self.assertEqual(result['status'],'idle')
+
+    def test_failed_creation_emits_no_change(self):
+        service,sdk=self._creation_service()
+        service.records.create_job.side_effect=RuntimeError('write failed')
+        with self.assertRaisesRegex(RuntimeError,'write failed'):
+            asyncio.run(service.create_job(video_url='https://example.invalid/test'))
+        self.assertNotIn('web.event',_targets(sdk))
+
+    def test_dedup_only_notifies_after_actual_metadata_update(self):
+        service,sdk=self._creation_service(dedup=True)
+        service.find_by_video_url.return_value={'job_id':'existing','status':'idle','title':''}
+        result=asyncio.run(service.create_job(video_url='https://example.invalid/test'))
+        self.assertTrue(result['deduped'])
+        self.assertNotIn('web.event',_targets(sdk))
+        result=asyncio.run(service.create_job(video_url='https://example.invalid/test',title='new source title'))
+        service._update.assert_awaited_once_with('existing',title='new source title')
+        self.assertEqual(sdk.request.await_args.kwargs['data'], {'type':'job.changed','topic':'scheduler/job/source_metadata_changed','job_id':'existing','title':'new source title'})
+
     def test_metadata_failure_is_treated_as_absent(self):
         service, sdk = _service('Active')
         sdk.query_runtime = AsyncMock(side_effect=RuntimeError('kernel busy'))
